@@ -4,6 +4,7 @@
 //   adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 //   node e2e/android-baseline.mjs [--out <dir>] [--only A,B] [--skip T,U] [--port 9222]
 //                                 [--record | --extend V,R4] [--accept <check ids>]
+//                                 [--expected-changes <manifest.json>]
 //
 // The device is chosen like plain adb does (ANDROID_SERIAL, or the only one connected).
 //
@@ -20,7 +21,10 @@
 // run has failed or blocked checks, except those listed with --accept.
 //
 // Nothing here knows which camera backend is installed: the same run is the regression oracle for a
-// replacement backend.
+// replacement backend. Such a backend is judged with --expected-changes: the recorded snapshot of the
+// reference backend stays as it is, every difference and every failed check must be named by the
+// manifest together with the decision it implements, and anything not named fails the run (see
+// lib/expected-changes.mjs). A run with a manifest never writes a snapshot.
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -30,7 +34,9 @@ import { connect } from './lib/cdp.mjs';
 import { attachHarness } from './lib/harness-client.mjs';
 import { extensionFor, inspectImage, inspectMp4 } from './lib/image-info.mjs';
 import { boundingBox, colorVariety, decodePng, isColor, isNotColor } from './lib/png.mjs';
+import { classifyChecks, classifyDifferences, loadManifest, renderMarkdown, totalsByDecision } from './lib/expected-changes.mjs';
 import { compareSnapshot, createReport } from './lib/report.mjs';
+import { rememberRotation, restoreOnSignals } from './lib/rotation.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const argv = process.argv.slice(2);
@@ -53,6 +59,20 @@ if (flag('record') && extend.length > 0) {
   console.error('android-baseline: --record and --extend exclude each other');
   process.exit(2);
 }
+const manifestPath = option('expected-changes') ? resolve(option('expected-changes')) : null;
+if (manifestPath && (flag('record') || extend.length > 0)) {
+  console.error('android-baseline: a run judged with --expected-changes never writes a snapshot; drop --record / --extend');
+  process.exit(2);
+}
+let manifest = null;
+if (manifestPath) {
+  try {
+    manifest = loadManifest(manifestPath);
+  } catch (error) {
+    console.error(`android-baseline: ${error.message}`);
+    process.exit(2);
+  }
+}
 const { sleep } = device;
 
 const MAGENTA = [255, 0, 255];
@@ -70,7 +90,12 @@ const MAX_DURATION_WAIT_MS = 4000;
 const MAX_DURATION_ACCEPTED_S = [MAX_DURATION_MS / 1000 - 0.5, MAX_DURATION_MS / 1000 + 1];
 
 mkdirSync(outDir, { recursive: true });
-const report = createReport({ kind: 'android-baseline', title: 'Example app — Android baseline (current plugin backend)' });
+const report = createReport({
+  kind: 'android-baseline',
+  title: manifest
+    ? `Example app — Android run judged against the recorded baseline with expected changes (${manifest.title ?? 'manifest'})`
+    : 'Example app — Android baseline (current plugin backend)',
+});
 const info = device.deviceInfo();
 const deviceKey = `api${info.sdk}-${info.widthPx}x${info.heightPx}-${info.densityDpi}dpi`;
 const exercised = new Set();
@@ -1281,6 +1306,10 @@ defineCase('V', 'Device turned while a preview is running', async (t) => {
 console.log(`android-baseline: ${info.model} · API ${info.sdk} · ${info.widthPx}x${info.heightPx} @ ${info.densityDpi} dpi · ${appId}`);
 
 let exitCode = 1;
+// The run switches automatic rotation off and turns the display. Both settings are put back when
+// it ends, however it ends.
+const rotationSettings = rememberRotation(device);
+restoreOnSignals(rotationSettings.restore);
 try {
   device.tryShell(`pm grant ${appId} android.permission.CAMERA`);
   device.tryShell(`pm grant ${appId} android.permission.RECORD_AUDIO`);
@@ -1361,7 +1390,19 @@ try {
     });
   }
 
-  writeFileSync(join(outDir, 'logcat.txt'), device.adbRaw(['logcat', '-d', '-v', 'time', '-s', 'CameraPreview:V', 'CameraActivity:V', 'Preview:V', 'AndroidRuntime:E', 'Capacitor:E']));
+  const logcat = device.adbRaw(['logcat', '-d', '-v', 'time', '-s', 'CameraPreview:V', 'CameraActivity:V', 'Preview:V', 'CameraXPreviewSession:V', 'AndroidRuntime:E', 'Capacitor:E']);
+  writeFileSync(join(outDir, 'logcat.txt'), logcat);
+  if (manifest?.backendMarker) {
+    // The log line the backend writes once per session shows which backend actually ran.
+    const lines = logcat.toString('utf8').split('\n').filter((line) => line.includes(manifest.backendMarker));
+    report.check({
+      id: 'backend-marker',
+      type: 'harness',
+      title: `The device log shows the backend the manifest is written for ("${manifest.backendMarker}")`,
+      pass: lines.length > 0,
+      actual: { lines: lines.length, first: lines[0]?.trim() ?? null },
+    });
+  }
   if (await alive()) {
     writeFileSync(join(outDir, 'test-record.json'), `${JSON.stringify(await harness.exportRecord(), null, 1)}\n`);
   }
@@ -1400,6 +1441,43 @@ try {
         pass: false,
         actual: { notWritten: comparison.reason, differences: comparison.differences.slice(0, 20) },
       });
+    } else if (manifest) {
+      // Another backend than the recorded one: every difference must be named by the manifest.
+      const differences = classifyDifferences(comparison.differences, manifest, deviceKey);
+      const checks = classifyChecks(report.checks(), manifest, ['snapshot']);
+      const totals = totalsByDecision(manifest, differences.matched, checks.changed);
+      checks.changed.forEach((entry) => report.markChanged(entry.id, entry.decision));
+      writeFileSync(
+        join(outDir, 'expected-changes.json'),
+        `${JSON.stringify({ manifest: manifestPath, snapshot: snapshotName, deviceKey, totals, differences, checks }, null, 1)}\n`,
+      );
+      writeFileSync(
+        join(outDir, 'expected-changes.md'),
+        renderMarkdown({ title: report.title, snapshotName, deviceKey, manifestName: option('expected-changes'), manifest, differences, checks }),
+      );
+      for (const [decision, total] of Object.entries(totals).sort(([a], [b]) => a.localeCompare(b))) {
+        report.note(
+          `expected changes ${decision}${total.temporary ? ' (temporary)' : ''}: ${total.differences} snapshot difference(s), ${total.checks} check(s) — ${total.what}`,
+        );
+      }
+      report.check({
+        id: 'snapshot',
+        title: `Every difference from ${snapshotName} is named by the expected-change manifest, and every named change was observed`,
+        pass: differences.unmatched.length === 0 && differences.missing.length === 0,
+        actual: {
+          differences: comparison.differences.length,
+          named: differences.matched.length,
+          notNamed: differences.unmatched.slice(0, 20),
+          namedButNotObserved: differences.missing.slice(0, 20),
+        },
+      });
+      report.check({
+        id: 'expected-check-changes',
+        type: 'harness',
+        title: 'Every check that did not pass is named by the manifest, and every named check change was observed',
+        pass: checks.unexpected.length === 0 && checks.missing.length === 0,
+        actual: { named: checks.changed.length, notNamed: checks.unexpected.slice(0, 20), namedButNotObserved: checks.missing.slice(0, 20) },
+      });
     } else {
       report.check({
         id: 'snapshot',
@@ -1428,6 +1506,7 @@ try {
   report.note(`run aborted: ${error.message ?? error}`);
   report.write(outDir, { deviceKey });
 } finally {
+  rotationSettings.restore();
   page?.close();
   device.removeForward(port);
 }

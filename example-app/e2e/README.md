@@ -1,12 +1,13 @@
 # Example-app end-to-end runs
 
-Three scripts drive the example app through its automation entry point,
+Four scripts drive the example app through its automation entry point,
 `window.__cameraPreviewHarness`, so an automated run executes the same code a manual tap does.
 They need Node 22 or newer and nothing else: no test framework and no extra packages.
 
 | Script | Target | What it is evidence of |
 |---|---|---|
 | `android-baseline.mjs` | Android emulator or device, over `adb` and the WebView's DevTools socket | What the plugin's Android backend does: every method and option, geometry measured from screenshots, concurrency, lifecycle, permissions, recording |
+| `android-camerax.mjs` | The same | What the CameraX backend promises beyond the recorded baseline: capture shape, size and quality arguments, EXIF, rotation, the selected streams, a burst |
 | `web-smoke.mjs` | Headless Chrome with a fake camera | The shared example app and the web implementation |
 | `ios-smoke.mjs` | iOS simulator (no camera) | The example app builds, launches and renders on iOS, and every call settles or is reported as unsettled |
 
@@ -61,6 +62,7 @@ emulator must have cameras: start it with `-camera-back emulated -camera-front e
 | `--extend V,R4` | Add the named cases to an existing snapshot if it does not have them yet; compare everything else |
 | `--accept <check ids>` | Checks that may be failed or blocked in a run that is recorded or used to extend |
 | `--port <n>` | Local port forwarded to the WebView (default 9222) |
+| `--expected-changes <file>` | Judge a backend other than the recorded one: see "Judging another Android backend" below |
 
 Besides the checks, the run produces a **snapshot**: every outcome, rejection message, image format,
 encoded size and EXIF orientation it saw, without timings or payload sizes. It is compared with
@@ -101,6 +103,153 @@ The run turns off the harness's automatic stop (it needs no controls), and after
 when the app was paused by something outside the run — a system dialog shortly after an emulator
 has booted, for example — because such a pause can change what a call answers. Let a freshly booted
 emulator settle for a minute before starting a run.
+
+## Judging another Android backend against the recorded baseline
+
+The snapshots under `e2e/baseline/` describe the Camera1 backend. A replacement backend is not made
+to pass by re-recording them. It is run with an expected-change manifest:
+
+```sh
+node e2e/android-baseline.mjs --expected-changes e2e/expected-changes/android-camerax-stage2.json
+```
+
+The manifest lists every difference the backend is meant to show, each under the decision or
+correction it implements: pattern rules for what is the same on every device (for example the fixed
+rejection of a method the migration has not reached yet) and, per device configuration, the exact old
+and new value of each path that changes (picture sizes, mostly). A rule names the case or the call it
+is about and the exact new value: an error is accepted only on the path of the method that was called
+and only with that method's own message. A rule whose path begins with a wildcard is refused, because
+"any error anywhere with this text" would turn a failure of a working call into an expected change.
+The run then sorts what it saw:
+
+- a difference or a failed check the manifest names is reported as `changed`, with its decision;
+- one the manifest does not name fails the run — it is a regression until someone decides otherwise;
+- a named change that did not happen fails the run as well;
+- a blocked or skipped check is never counted as changed or passed.
+
+`expected-changes.md` in the output folder shows the totals per decision first and then every single
+item. Decisions listed as `temporary` in the manifest are limitations of an intermediate migration
+stage; the stage that removes a limitation removes its entries. A run with a manifest never writes a
+snapshot, and `--record` / `--extend` are refused together with it. If the manifest names a
+`backendMarker`, the run also checks that the device log contains it, so that a run cannot be judged
+with the manifest of a backend that was not the one installed.
+
+A new device configuration needs its own block of exact values. Take them from a run you have looked
+at, and check each new picture size against the stream and the rectangle the backend logged — do not
+copy a run's output into the manifest unread.
+
+## Android CameraX checks
+
+```sh
+node e2e/android-camerax.mjs                  # or: npm run e2e:android:camerax
+```
+
+Checks that only the CameraX backend can meet, through the same automation entry point: the picture
+of a capture has the shape of the preview rectangle measured in a screenshot and stays under the
+default pixel ceiling, in both EXIF modes, as base64 and as a file, for both lenses; what `width`
+and `height` mean; `quality` (the quantisation table read from the bytes changes with it); the EXIF
+orientation at several display rotations and the absence of EXIF in normalised output; a fixed-size
+rectangle while the device is turned; the footer preset (`paddingBottom` with the height omitted, in
+front of the page and behind it); which preview stream was selected; and a burst of captures with
+memory samples. `--only` and `--skip` take case ids, `--burst <n>` sets the length of the burst.
+`measurements.json` holds the sizes, timings and memory samples.
+
+Both Android runs turn the display by switching automatic rotation off and setting the rotation.
+They read the two settings first and put them back when they end — also when they fail or are
+interrupted (`lib/rotation.mjs`) — so a device is left as it was found.
+
+### Picture content: the test scene
+
+A photo can have exactly the right dimensions and still show the wrong part of the frame, or show it
+turned or mirrored. To check that, the camera has to look at something that does not move and has no
+symmetry. `camera-scene.mjs` writes such a picture, and an emulator can use it as its camera:
+
+```sh
+node e2e/camera-scene.mjs /tmp/camera-scene.png
+emulator -avd <name> -camera-back imagefile:/tmp/camera-scene.png -camera-front imagefile:/tmp/camera-scene.png
+node e2e/android-camerax.mjs --require-scene
+```
+
+The scene (`lib/scene.mjs`) is a red-to-the-right, green-to-the-bottom background with marks that are
+the only blue in it: dots at places that follow no pattern, a different bar near each edge, a cross in
+the centre and a letter F. For each compared capture the run cuts the preview rectangle out of a
+screenshot, lets the WebView decode the photo (without its EXIF segment, so that nothing is turned on
+the way), turns the pixels as the photo's Orientation tag says, and finds the marks in both
+(`lib/landmarks.mjs`). Every mark clear of the border must be at the same place in both — the same
+fraction of the width and of the height, within 1 % — and have a similar size. The same photo
+mirrored, upside down, shifted by 5 % and enlarged by 8 % must each be rejected, or the comparison
+could not have told a wrong photo from a right one in that view.
+
+The front camera's preview is a mirror image. Its normalised photo is mirrored the same way and is
+compared as it is; its EXIF-preserving photo holds the sensor's pixels, which are not mirrored, and
+is compared after mirroring it.
+
+The whole photo is compared with the whole preview on screen. The photo is of the rectangle the
+plugin laid out, and the run checks that this rectangle is what is visible: it reads the rectangle
+the backend logged, places it on screen from the calibration and the `x`/`y` of the call, and
+compares it with the preview measured in the screenshot, edge by edge, with two pixels of rounding.
+
+The preview is measured against a one-colour page. Before each such screenshot the run asks the page
+whether it has rendered that colour (`lib/backdrop.mjs`): on a busy device the page can take longer
+than a fixed pause, and a screenshot taken before then shows the page's controls and measures the
+whole window. A page that does not render it in time stops the case with that reason.
+
+Two runners side by side need a host port each (`--port`): both default to 9222, and `adb forward`
+hands a port to the device that asked last.
+
+A rectangle that reaches beyond the visible preview — a preview that is partly off screen — **fails**
+the check, on any device and in any case, unless it is a recorded exception. The exceptions are in
+`expected-changes/android-camerax-framing-exceptions.json`; each names a device configuration, a
+case, the captures, both sizes, and the overflow at each edge with a rounding tolerance (at most
+4 px). For a clipping that matches an entry exactly, the run reports two things:
+
+- the whole-photo check, which does not pass there, as `changed` under the decision the entry names,
+  with the size of the difference;
+- a second check, `…-visible-region`: the preview matches the part of the photo that corresponds to
+  it, and does not match that part taken at the opposite edge or for twice the overflow.
+
+A clipping on another device or in another case, at another edge, or larger or smaller than
+recorded, is not an exception and fails (`lib/framing.mjs`, `test/framing.test.mjs`).
+
+There is one entry: on the API 34 emulator's Pixel 6 profile, a preview started upright without a
+size is 2400 x 1080 after a turn to landscape (the rule recorded for the old backend exchanges the
+measured sides and fixes them), while the landscape window is 2272 px wide because it stays clear of
+the camera cutout. 128 px, 5.33 % of the rectangle, are off screen at its right edge, and the photo
+contains that strip. The entry goes away when the deferred geometry decision (D19) changes the rule.
+
+Each compared pair is kept in the output folder: `<case>-<name>-preview.png` (the preview rectangle
+as it was on screen), `<case>-<name>.jpg` (the photo, untouched) and `<case>-<name>-landmarks.json`
+(the rectangle's bounds in the screenshot, the bands the system draws on, and every pair of marks).
+
+With any other camera picture — the emulator's default moving scene, a webcam — these checks are
+reported as not run. `--require-scene` makes a missing scene a failure instead, so that a run that
+was meant to compare content cannot pass without doing so. The recorded Camera1 snapshots were taken
+with the emulator's default cameras; run `android-baseline.mjs` with those, not with the scene.
+
+An emulator shows the image file upright for the device's orientation and, held upright, only a part
+of it. Physical cameras are not covered by this: lens distortion, autofocus and exposure need a device
+and a printed chart.
+
+### The Orientation tag
+
+In EXIF-preserving mode the plugin returns the pixels in the order the camera delivered them and
+tags the rotation they still need. What is promised is the picture as displayed, not the order of the
+encoded pixels: for pixels in the sensor's order the tag is the code of the frame's rotation (1, 6, 3
+or 8); for a JPEG the camera had already turned it is the code of what is left, usually 1. The checks
+therefore require the tag to be the code of the rotation the backend logged as left to do, and show
+by the scene's marks that the displayed picture is the right way up — at a display rotation of 270°
+this is a frame that needs a half turn, whose size cannot show a mistake. A display that is itself
+upside down (180°) is a different case; the emulator does not take that rotation, and it is listed as
+not run here.
+
+### Memory
+
+The burst case reads `dumpsys meminfo` before the preview exists, while it runs, every five captures,
+after the burst and after `stop()`. A reading that is missing makes the checks built on the series
+inconclusive (`blocked`); it is never counted as zero. What the processing holds at its largest is
+read inside the process and logged with every capture (`mem[…]`): the bytes of the bitmaps, and the
+used Java heap and allocated native heap at that moment and at the start of the same capture. The
+process-wide peak inside that window of some tens of milliseconds is not measured.
 
 ## Web smoke
 

@@ -1,0 +1,23 @@
+{
+ "title": "Android CameraX backend: known cases in which the photo shows more than the preview on screen",
+ "comment": [
+  "Read by e2e/android-camerax.mjs. By default a photo is compared with the preview on screen as a whole.",
+  "An entry here names one measured situation in which the rectangle the plugin laid out is larger than what is visible, so that the photo - which is of the whole rectangle - contains a strip the preview does not show.",
+  "Only a clipping that matches an entry in device, case, capture, sizes, edge and amount (within tolerancePx, which is rounding) is treated as known: the visible part is then compared, and the difference of the whole photo is reported as a change named by the entry's decision. Any other clipping fails.",
+  "An entry is removed when the decision it names changes the layout."
+ ],
+ "exceptions": [
+  {
+   "id": "d19-default-rectangle-after-turn-on-cutout-display",
+   "decision": "D19",
+   "device": "api34-1080x2400-420dpi",
+   "case": "metadata",
+   "names": "^(rear|front)-(exif|normalised)-turn(90|270)$",
+   "rectangle": [2400, 1080],
+   "visible": [2272, 1080],
+   "overflowPx": { "left": 0, "top": 0, "right": 128, "bottom": 0 },
+   "tolerancePx": 2,
+   "why": "A preview started upright without a size follows its parent (1080x2400). On a turn to landscape the rule recorded for the Camera1 backend (D19, deferred) exchanges the measured sides and fixes them: 2400x1080. On this display the landscape window is 2272 px wide - it stays clear of the camera cutout - so 128 px of the rectangle, 5.33 % of its width, are off screen at its right edge. Measured on 25 November 2026 on the Pixel 6 profile of the API 34 emulator."
+  }
+ ]
+}

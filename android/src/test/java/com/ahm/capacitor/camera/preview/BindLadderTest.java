@@ -1,0 +1,86 @@
+package com.ahm.capacitor.camera.preview;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+
+import com.ahm.capacitor.camera.preview.BindLadder.Configuration;
+import java.util.ArrayList;
+import java.util.List;
+import org.junit.Test;
+
+/** The two-step ladder of use-case sets, with a binder that fails on demand (BND-U01, BND-U02). */
+public class BindLadderTest {
+
+    private final List<String> events = new ArrayList<>();
+
+    private BindLadder.Binder failing(final Configuration... failures) {
+        return (configuration) -> {
+            events.add("bind " + configuration);
+            for (Configuration failure : failures) {
+                if (failure == configuration) {
+                    throw new IllegalArgumentException("No supported surface combination is found (" + configuration + ")");
+                }
+            }
+        };
+    }
+
+    private final BindLadder.FallbackListener listener = (from, to, reason) -> events.add("fallback " + from + "->" + to + ": " + reason);
+
+    @Test
+    public void thePreferredSetIsBoundAndNothingElseIsTried() {
+        BindLadder.Result result = BindLadder.bind(failing(), listener);
+
+        assertEquals(Configuration.I0, result.bound);
+        assertFalse(result.usedFallback());
+        assertNull(result.fallbackReason);
+        assertNull(result.failure);
+        assertEquals(1, events.size());
+        assertEquals("bind I0", events.get(0));
+    }
+
+    /** BND-U01 */
+    @Test
+    public void whenThePreferredSetThrowsTheReducedSetIsBoundAndTheFallbackIsAnnouncedInBetween() {
+        BindLadder.Result result = BindLadder.bind(failing(Configuration.I0), listener);
+
+        assertEquals(Configuration.I1, result.bound);
+        assertTrue(result.usedFallback());
+        assertEquals("IllegalArgumentException: No supported surface combination is found (I0)", result.fallbackReason);
+        assertNull(result.failure);
+        assertEquals(3, events.size());
+        assertEquals("bind I0", events.get(0));
+        // The listener runs before the second attempt: that is where the new generation begins and
+        // a waiting start or flip is moved to it.
+        assertEquals("fallback I0->I1: IllegalArgumentException: No supported surface combination is found (I0)", events.get(1));
+        assertEquals("bind I1", events.get(2));
+    }
+
+    /** BND-U02 */
+    @Test
+    public void whenTheReducedSetThrowsTooTheResultCarriesItsReasonAndNothingIsRetried() {
+        BindLadder.Result result = BindLadder.bind(failing(Configuration.I0, Configuration.I1), listener);
+
+        assertFalse(result.isBound());
+        assertNull(result.bound);
+        assertEquals("IllegalArgumentException: No supported surface combination is found (I1)", result.failure);
+        assertEquals("IllegalArgumentException: No supported surface combination is found (I0)", result.fallbackReason);
+        assertEquals("exactly two attempts", 3, events.size());
+    }
+
+    @Test
+    public void aCheckedOrAnUncheckedExceptionOfTheBinderIsTreatedTheSame() {
+        BindLadder.Result result = BindLadder.bind(
+            (configuration) -> {
+                if (configuration == Configuration.I0) {
+                    throw new java.util.concurrent.ExecutionException("camera provider failed", null);
+                }
+            },
+            null
+        );
+
+        assertEquals("a listener is optional", Configuration.I1, result.bound);
+        assertEquals("ExecutionException: camera provider failed", result.fallbackReason);
+    }
+}

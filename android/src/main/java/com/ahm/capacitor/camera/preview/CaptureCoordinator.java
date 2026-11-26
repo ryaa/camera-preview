@@ -1,7 +1,7 @@
 package com.ahm.capacitor.camera.preview;
 
 /**
- * Framework-free gate around Camera1 still capture.
+ * Framework-free gate around still capture.
  *
  * <p>It guarantees three things that issue #424 showed were missing:
  *
@@ -9,7 +9,7 @@ package com.ahm.capacitor.camera.preview;
  *   <li>a capture is refused, with a reason, when there is no camera, when the preview has not
  *       produced a first frame yet, when the fragment is not resumed, or when another capture is
  *       already in flight - instead of silently returning and leaving the caller unresolved;
- *   <li>every synchronous Camera1 call made while setting up and triggering the capture runs
+ *   <li>every synchronous camera call made while setting up and triggering the capture runs
  *       inside an exception boundary, so a {@code RuntimeException} such as
  *       {@code "takePicture failed"} becomes an error callback rather than an uncaught exception
  *       that terminates the process;
@@ -23,7 +23,7 @@ package com.ahm.capacitor.camera.preview;
  * interfere with - the wrong request. Every settlement therefore names the token it believes it
  * owns, and only the token that is still active wins.
  *
- * <p>This class performs no Camera1 work itself; the caller injects it as a {@link CaptureAction}.
+ * <p>This class performs no camera work itself; the caller injects it as a {@link CaptureAction}.
  * That keeps the decision and exactly-once logic unit testable on the JVM.
  */
 class CaptureCoordinator {
@@ -36,7 +36,7 @@ class CaptureCoordinator {
     static final String ERROR_NOT_RESUMED = "camera preview is not resumed";
     static final String ERROR_CAPTURE_IN_PROGRESS = "a capture is already in progress";
 
-    /** The Camera1 capture setup and {@code takePicture()} invocation supplied by the caller. */
+    /** The capture setup and {@code takePicture()} invocation supplied by the caller. */
     interface CaptureAction {
         void run() throws Exception;
     }
@@ -110,14 +110,14 @@ class CaptureCoordinator {
     }
 
     /**
-     * Runs the injected Camera1 capture work inside an exception boundary. A failure releases the
+     * Runs the injected capture work inside an exception boundary. A failure releases the
      * capture slot and is reported once; it never propagates to the caller's thread.
      */
     void performCapture(long token, CaptureAction action, ErrorReporter reporter) {
         try {
             action.run();
         } catch (Exception exception) {
-            // Covers RuntimeException from getParameters()/setParameters()/takePicture() as well
+            // Covers RuntimeException from the camera's takePicture() and its set-up as well
             // as checked exceptions. Without this boundary the crash in issue #424 reached the
             // thread's default handler and terminated the process.
             if (finishCapture(token)) {
@@ -159,9 +159,10 @@ class CaptureCoordinator {
      * Decides the single outcome of a completed capture from the image-processing result and the
      * synchronous outcome of the post-capture preview restart.
      *
-     * <p>Camera1 stops the preview to take a picture, so the restart is part of completing the
-     * capture. A restart that throws leaves the app with no live preview; reporting the image as a
-     * success would hide that. The rule is deterministic:
+     * <p>The Camera1 backend stopped the preview to take a picture, so the restart was part of
+     * completing the capture. A restart that throws leaves the app with no live preview; reporting
+     * the image as a success would hide that. CameraX does not interrupt the preview for a still, so
+     * with that backend the restart outcome is always null. The rule is deterministic:
      *
      * <ul>
      *   <li>image processing failed - that is the primary error, because it is the failure of the

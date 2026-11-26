@@ -1,17 +1,20 @@
 package com.ahm.capacitor.camera.preview;
 
 /**
- * Framework-free state machine that reconciles the two asynchronous inputs a Camera1 preview
- * needs before it can run: an opened {@code android.hardware.Camera} and a usable output target
- * (a {@code SurfaceHolder} for the SurfaceView path, or a {@code SurfaceTexture} for the
- * TextureView/opacity path).
+ * Framework-free state machine that reconciles the two asynchronous inputs a camera preview needs
+ * before it can run: a camera and a usable output target. With the CameraX backend the camera input
+ * is "the camera provider has resolved and has a camera for the requested facing", and the output
+ * input is "the container of the preview rectangle is laid out with a size", so a view port can be
+ * built. (The class was written for the Camera1 backend, where the inputs were an opened
+ * {@code android.hardware.Camera} and a surface; its behaviour is unchanged.)
  *
  * <p>The two inputs can arrive in either order. Whichever arrives last must trigger the
- * configure/start work, and repeated callbacks for an input that is already known must be
- * idempotent. This class owns that decision so it can be unit tested on the JVM without any
- * Android framework dependency; {@link Preview} performs the resulting Camera1 side effects.
+ * bind work, and repeated callbacks for an input that is already known must be idempotent. This
+ * class owns that decision so it can be unit tested on the JVM without any Android framework
+ * dependency; {@link CameraXPreviewSession} performs the resulting side effects, and
+ * {@link GenerationEvidence} decides which session an event belongs to.
  *
- * <p>Readiness is <em>not</em> "startPreview() returned". It is "the camera delivered its first
+ * <p>Readiness is <em>not</em> "the bind returned". It is "the camera delivered its first
  * preview frame", signalled through {@link #onFirstFrame(long)}. See issue #424.
  *
  * <p>Every callback carries the session id it was registered for. A session is invalidated by
@@ -19,7 +22,7 @@ package com.ahm.capacitor.camera.preview;
  * complete the current start attempt.
  *
  * <p>All methods are synchronized on this instance and never call out to other components, so
- * they cannot deadlock against the Android UI or Camera1 callback threads.
+ * they cannot deadlock against the Android UI or camera callback threads.
  */
 class PreviewSessionCoordinator {
 
@@ -28,9 +31,9 @@ class PreviewSessionCoordinator {
         IDLE,
         /** A camera is attached but the output target is not usable yet. */
         WAITING_FOR_OUTPUT,
-        /** Binding the output target, configuring parameters and calling startPreview(). */
+        /** Binding the use cases to the camera. */
         CONFIGURING,
-        /** startPreview() returned; waiting for the first delivered preview frame. */
+        /** The bind returned; waiting for the first delivered preview frame. */
         WAITING_FIRST_FRAME,
         /** A first preview frame was delivered; the preview is genuinely usable. */
         READY,
@@ -137,13 +140,13 @@ class PreviewSessionCoordinator {
         }
     }
 
-    /** Called immediately before the caller binds the output and configures Camera1 parameters. */
+    /** Called immediately before the caller binds the use cases. */
     synchronized void onPreviewStarting() {
         state = State.CONFIGURING;
     }
 
     /**
-     * Called after {@code Camera.startPreview()} returned without throwing. This is necessary but
+     * Called after the bind returned without throwing. This is necessary but
      * not sufficient for readiness, so the session moves to {@link State#WAITING_FIRST_FRAME}.
      */
     synchronized void onPreviewStarted() {
@@ -153,7 +156,7 @@ class PreviewSessionCoordinator {
     }
 
     /**
-     * Called when Camera1 delivers the first preview frame of a session.
+     * Called when the camera delivers the first preview frame of a session.
      *
      * @param session the session the one-shot frame callback was registered for
      * @return true exactly once per session, when the caller must announce that the preview is

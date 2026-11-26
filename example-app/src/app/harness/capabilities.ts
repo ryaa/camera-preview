@@ -6,6 +6,11 @@
  *
  * It describes the plugin as it is today, including behaviour that contradicts the TypeScript
  * documentation. It is not a statement of what the plugin should do.
+ *
+ * Android is described at stage 2 of its migration from Camera1 to CameraX, an intermediate state
+ * that is not released: preview, readiness, flip and still capture run on CameraX; sampling, flash,
+ * opacity, gestures and recording keep their entry points and reject with a fixed message until the
+ * next stage adds them. Those entries carry the note `ANDROID_STAGE_2`.
  */
 
 export type HarnessPlatform = 'android' | 'ios' | 'web';
@@ -63,6 +68,13 @@ const yes = (note?: string): PlatformSupport => ({ level: 'supported', note });
 const partial = (note: string): PlatformSupport => ({ level: 'partial', note });
 const no = (note: string): PlatformSupport => ({ level: 'unsupported', note });
 
+/** The message suffix the Android backend rejects with for a method its next migration stage adds. */
+export const ANDROID_STAGE_2 = 'not available in this build (migration stage 2)';
+/** A method that rejects with `<method> is ANDROID_STAGE_2`. */
+const nextStage = (): PlatformSupport => no(`rejects: ${ANDROID_STAGE_2}`);
+/** An option of such a method. */
+const nextStageOption = (): PlatformSupport => no(`the method rejects: ${ANDROID_STAGE_2}`);
+
 export const COVERAGE_ITEMS: readonly CoverageItem[] = [
   // Methods
   {
@@ -105,21 +117,21 @@ export const COVERAGE_ITEMS: readonly CoverageItem[] = [
     kind: 'method',
     label: 'captureSample()',
     exercisedBy: 'Dock → Sample; Live → Sample, repeated sampling',
-    support: { android: yes('always base64'), ios: yes(), web: partial('identical to capture()') },
+    support: { android: nextStage(), ios: yes(), web: partial('identical to capture()') },
   },
   {
     id: 'getSupportedFlashModes',
     kind: 'method',
     label: 'getSupportedFlashModes()',
     exercisedBy: 'Live → Flash → Query',
-    support: { android: yes(), ios: yes(), web: no('throws "not supported under the web platform"') },
+    support: { android: nextStage(), ios: yes(), web: no('throws "not supported under the web platform"') },
   },
   {
     id: 'setFlashMode',
     kind: 'method',
     label: 'setFlashMode()',
     exercisedBy: 'Live → Flash chips, including an unsupported value',
-    support: { android: yes(), ios: yes(), web: no('throws "not supported under the web platform"') },
+    support: { android: nextStage(), ios: yes(), web: no('throws "not supported under the web platform"') },
   },
   {
     id: 'setOpacity',
@@ -127,7 +139,7 @@ export const COVERAGE_ITEMS: readonly CoverageItem[] = [
     label: 'setOpacity()',
     exercisedBy: 'Live → Opacity → Apply',
     support: {
-      android: partial('applies only with enableOpacity; the promise never settles'),
+      android: nextStage(),
       ios: no('method is not registered'),
       web: yes('ignores opacity 0'),
     },
@@ -138,7 +150,7 @@ export const COVERAGE_ITEMS: readonly CoverageItem[] = [
     label: 'startRecordVideo()',
     exercisedBy: 'Live → Record → Start',
     support: {
-      android: yes('resolves before recording has started'),
+      android: nextStage(),
       ios: partial('recording is not implemented: with a preview running the call never settles and no file is written'),
       web: no('rejects as unimplemented'),
     },
@@ -149,7 +161,7 @@ export const COVERAGE_ITEMS: readonly CoverageItem[] = [
     label: 'stopRecordVideo()',
     exercisedBy: 'Live → Record → Stop',
     support: {
-      android: yes('resolves { videoFilePath }, which the declared return type omits'),
+      android: nextStage(),
       ios: partial('never settles, and stops nothing: recording is not implemented'),
       web: no('rejects as unimplemented'),
     },
@@ -204,7 +216,7 @@ export const COVERAGE_ITEMS: readonly CoverageItem[] = [
     label: 'paddingBottom',
     exercisedBy: 'Configure → Rectangle; footer presets',
     support: {
-      android: partial('applied only when height is also sent'),
+      android: yes('with or without height'),
       ios: yes(),
       web: no('ignored'),
     },
@@ -246,7 +258,7 @@ export const COVERAGE_ITEMS: readonly CoverageItem[] = [
     kind: 'start-option',
     label: 'storeToFile',
     exercisedBy: 'Configure → Output; Results shows the path and the WebView URL',
-    support: { android: partial('capture() only; samples stay base64'), ios: yes(), web: no('ignored') },
+    support: { android: yes('capture(); captureSample() is not available in this build'), ios: yes(), web: no('ignored') },
   },
   {
     id: 'start.disableExifHeaderStripping',
@@ -272,7 +284,7 @@ export const COVERAGE_ITEMS: readonly CoverageItem[] = [
     label: 'disableAudio',
     exercisedBy: 'Configure → Behaviour; record with and without audio',
     support: {
-      android: partial('ignored; recording always opens the microphone'),
+      android: partial(`ignored; recording is ${ANDROID_STAGE_2}`),
       ios: yes(),
       web: yes('omitting it asks for the microphone'),
     },
@@ -282,14 +294,22 @@ export const COVERAGE_ITEMS: readonly CoverageItem[] = [
     kind: 'start-option',
     label: 'enableOpacity',
     exercisedBy: 'Configure → Behaviour; then Live → Opacity',
-    support: { android: yes(), ios: no('ignored'), web: partial('opacity works without it') },
+    support: {
+      android: partial(`accepted, no effect: opacity is ${ANDROID_STAGE_2}`),
+      ios: no('ignored'),
+      web: partial('opacity works without it'),
+    },
   },
   {
     id: 'start.enableZoom',
     kind: 'start-option',
     label: 'enableZoom',
     exercisedBy: 'Configure → Behaviour; pinch inside the preview, tap to focus',
-    support: { android: yes(), ios: yes(), web: no('ignored') },
+    support: {
+      android: partial(`accepted, no effect: pinch zoom and tap to focus are ${ANDROID_STAGE_2}`),
+      ios: yes(),
+      web: no('ignored'),
+    },
   },
 
   // Options of the other calls
@@ -298,63 +318,75 @@ export const COVERAGE_ITEMS: readonly CoverageItem[] = [
     kind: 'call-option',
     label: 'capture: quality',
     exercisedBy: 'Live → Capture',
-    support: { android: yes(), ios: yes(), web: partial('omitted switches the output to PNG') },
+    support: {
+      android: yes('integers 0 to 100, omitted means 85; a value outside rejects'),
+      ios: yes(),
+      web: partial('omitted switches the output to PNG'),
+    },
   },
   {
     id: 'capture.width',
     kind: 'call-option',
     label: 'capture: width',
     exercisedBy: 'Live → Capture',
-    support: { android: yes('selects a sensor picture size'), ios: partial('ignored'), web: partial('ignored') },
+    support: {
+      android: yes('with height: the picture fits inside both, keeps the preview framing and is never enlarged; alone: ignored'),
+      ios: partial('ignored'),
+      web: partial('ignored'),
+    },
   },
   {
     id: 'capture.height',
     kind: 'call-option',
     label: 'capture: height',
     exercisedBy: 'Live → Capture',
-    support: { android: yes('selects a sensor picture size'), ios: partial('ignored'), web: partial('ignored') },
+    support: {
+      android: yes('with width: the picture fits inside both, keeps the preview framing and is never enlarged; alone: ignored'),
+      ios: partial('ignored'),
+      web: partial('ignored'),
+    },
   },
   {
     id: 'captureSample.quality',
     kind: 'call-option',
     label: 'captureSample: quality',
     exercisedBy: 'Live → Sample',
-    support: { android: yes(), ios: yes(), web: partial('omitted switches the output to PNG') },
+    support: { android: nextStageOption(), ios: yes(), web: partial('omitted switches the output to PNG') },
   },
   {
     id: 'setOpacity.opacity',
     kind: 'call-option',
     label: 'setOpacity: opacity',
     exercisedBy: 'Live → Opacity slider, including 0 and 1',
-    support: { android: yes('needs enableOpacity'), ios: no('method is not registered'), web: partial('ignores 0') },
+    support: { android: nextStageOption(), ios: no('method is not registered'), web: partial('ignores 0') },
   },
   {
     id: 'setFlashMode.flashMode',
     kind: 'call-option',
     label: 'setFlashMode: flashMode',
     exercisedBy: 'Live → Flash chips',
-    support: { android: yes(), ios: yes(), web: no('method throws') },
+    support: { android: nextStageOption(), ios: yes(), web: no('method throws') },
   },
   {
     id: 'startRecordVideo.position',
     kind: 'call-option',
     label: 'startRecordVideo: position',
     exercisedBy: 'Live → Record',
-    support: { android: partial('read, then ignored'), ios: no('ignored'), web: no('method rejects') },
+    support: { android: nextStageOption(), ios: no('ignored'), web: no('method rejects') },
   },
   {
     id: 'startRecordVideo.width',
     kind: 'call-option',
     label: 'startRecordVideo: width',
     exercisedBy: 'Live → Record',
-    support: { android: partial('read, then ignored'), ios: no('ignored'), web: no('method rejects') },
+    support: { android: nextStageOption(), ios: no('ignored'), web: no('method rejects') },
   },
   {
     id: 'startRecordVideo.height',
     kind: 'call-option',
     label: 'startRecordVideo: height',
     exercisedBy: 'Live → Record',
-    support: { android: partial('read, then ignored'), ios: no('ignored'), web: no('method rejects') },
+    support: { android: nextStageOption(), ios: no('ignored'), web: no('method rejects') },
   },
   {
     id: 'startRecordVideo.withFlash',
@@ -362,7 +394,7 @@ export const COVERAGE_ITEMS: readonly CoverageItem[] = [
     label: 'startRecordVideo: withFlash',
     exercisedBy: 'Live → Record',
     undeclared: true,
-    support: { android: yes(), ios: no('ignored'), web: no('method rejects') },
+    support: { android: nextStageOption(), ios: no('ignored'), web: no('method rejects') },
   },
   {
     id: 'startRecordVideo.maxDuration',
@@ -370,7 +402,7 @@ export const COVERAGE_ITEMS: readonly CoverageItem[] = [
     label: 'startRecordVideo: maxDuration',
     exercisedBy: 'Live → Record',
     undeclared: true,
-    support: { android: yes('milliseconds'), ios: no('ignored'), web: no('method rejects') },
+    support: { android: nextStageOption(), ios: no('ignored'), web: no('method rejects') },
   },
 ];
 

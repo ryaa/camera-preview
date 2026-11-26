@@ -3,17 +3,11 @@ package com.ahm.capacitor.camera.preview;
 import static android.Manifest.permission.CAMERA;
 
 import android.annotation.SuppressLint;
-import android.app.FragmentManager;
-import android.app.FragmentTransaction;
 import android.content.pm.ActivityInfo;
+import android.content.res.Configuration;
 import android.graphics.Color;
-import android.hardware.Camera;
-import android.util.DisplayMetrics;
-import android.util.TypedValue;
-import android.view.MotionEvent;
-import android.view.View;
 import android.view.ViewGroup;
-import android.widget.FrameLayout;
+import androidx.lifecycle.Lifecycle;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Logger;
 import com.getcapacitor.PermissionState;
@@ -23,17 +17,30 @@ import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
-import java.io.File;
-import java.util.List;
-import org.json.JSONArray;
 
+/**
+ * Bridge between the JavaScript API and the camera session.
+ *
+ * <p>This class reads the arguments of each call, owns the pending Capacitor calls and applies the
+ * host-level effects of {@code start()} and {@code stop()} (orientation lock, WebView transparency,
+ * stacking order). Everything about the camera is in {@link CameraXPreviewSession}.
+ *
+ * <p><b>Migration stage 2 - intermediate, not releasable.</b> The Android backend is CameraX.
+ * {@code start}, {@code stop}, {@code isCameraStarted}, {@code flip} and {@code capture} are
+ * implemented. {@code captureSample}, {@code getSupportedFlashModes}, {@code setFlashMode},
+ * {@code setOpacity}, {@code startRecordVideo} and {@code stopRecordVideo} keep their entry points
+ * and reject with a fixed message until the next stage adds them; the start options
+ * {@code enableZoom} and {@code enableOpacity} are accepted and have no effect yet.
+ */
 @CapacitorPlugin(name = "CameraPreview", permissions = { @Permission(strings = { CAMERA }, alias = CameraPreview.CAMERA_PERMISSION_ALIAS) })
-public class CameraPreview extends Plugin implements CameraActivity.CameraPreviewListener {
+public class CameraPreview extends Plugin implements CameraXPreviewSession.Listener {
 
     static final String CAMERA_PERMISSION_ALIAS = "camera";
 
-    private static String VIDEO_FILE_PATH = "";
-    private static String VIDEO_FILE_EXTENSION = ".mp4";
+    static final String ERROR_NOT_RUNNING = "Camera is not running";
+
+    /** Suffix of the rejection of every method that the next migration stage adds. */
+    static final String STAGE_2_PLACEHOLDER = " is not available in this build (migration stage 2)";
 
     // Pending Capacitor calls. Each slot is claimed atomically so a second request can never
     // overwrite a pending callback id, and is emptied by whoever settles the call, so every call
@@ -43,13 +50,11 @@ public class CameraPreview extends Plugin implements CameraActivity.CameraPrevie
     private final PendingCallSlot cameraStartCallbackId = new PendingCallSlot("start");
     private final PendingCallSlot cameraFlipCallbackId = new PendingCallSlot("flip");
 
-    private String recordCallbackId = "";
-
     // keep track of previously specified orientation to support locking orientation:
     private int previousOrientationRequest = -1;
 
-    private CameraActivity fragment;
-    private int containerViewId = 20;
+    /** The running preview, or null. Created and cleared on the main thread only. */
+    private volatile CameraXPreviewSession session;
 
     @PluginMethod
     public void start(PluginCall call) {
@@ -62,21 +67,20 @@ public class CameraPreview extends Plugin implements CameraActivity.CameraPrevie
 
     @PluginMethod
     public void flip(final PluginCall call) {
-        // Camera1 is owned by the looper it was opened on; the switch and its admission check must
-        // both run there.
+        // The switch and its admission check both run on the main thread, which owns the session.
         bridge
             .getActivity()
             .runOnUiThread(
                 new Runnable() {
                     @Override
                     public void run() {
-                        CameraActivity activeFragment = fragment;
-                        if (activeFragment == null) {
-                            call.reject("Camera is not running");
+                        CameraXPreviewSession activeSession = session;
+                        if (activeSession == null) {
+                            call.reject(ERROR_NOT_RUNNING);
                             return;
                         }
 
-                        String rejection = activeFragment.checkCanFlip();
+                        String rejection = activeSession.checkCanFlip();
                         if (rejection != null) {
                             call.reject(rejection);
                             return;
@@ -86,23 +90,16 @@ public class CameraPreview extends Plugin implements CameraActivity.CameraPrevie
                             return;
                         }
 
-                        // Saved before the switch starts, because switchCamera() can fail
-                        // synchronously (Camera.open) and must be able to reject this call.
+                        // Saved before the switch starts, because the switch can fail
+                        // synchronously and must be able to reject this call.
                         // NOTE: flip() stays pending until the switched-in camera's preview
-                        // produces its first frame, reported through onCameraFlipped(). Resolving
-                        // when switchCamera() returned reported success for a camera that may
-                        // never have opened or previewed (issue #424).
+                        // shows its first frame, reported through onCameraFlipped() (issue #424).
                         bridge.saveCall(call);
 
                         try {
-                            activeFragment.switchCamera();
+                            activeSession.flip();
                         } catch (Exception e) {
                             Logger.debug(getLogTag(), "Camera flip exception: " + e);
-                            // Releases the flip session first, so a throw part-way through the
-                            // switch cannot leave every later flip blocked as "already in
-                            // progress". Whichever of the two settles first wins; the other one
-                            // finds the slot empty and does nothing.
-                            activeFragment.discardPendingFlip("failed to flip camera");
                             rejectPendingCall(cameraFlipCallbackId, "failed to flip camera");
                         }
                     }
@@ -112,55 +109,57 @@ public class CameraPreview extends Plugin implements CameraActivity.CameraPrevie
 
     @PluginMethod
     public void setOpacity(PluginCall call) {
-        if (this.hasCamera(call) == false) {
-            call.reject("Camera is not running");
-            return;
-        }
-
-        bridge.saveCall(call);
-        Float opacity = call.getFloat("opacity", 1F);
-        fragment.setOpacity(opacity);
+        rejectUntilNextStage(call, "setOpacity");
     }
 
     @PluginMethod
-    public void capture(PluginCall call) {
-        if (this.hasCamera(call) == false) {
-            call.reject("Camera is not running");
-            return;
-        }
-        // A live Camera object is not readiness: until the preview has delivered a frame,
-        // Camera.takePicture() throws (issue #424).
-        if (!fragment.isPreviewReady()) {
-            call.reject("Camera preview is not ready");
-            return;
-        }
-        if (!captureCallbackId.claim(call.getCallbackId())) {
-            call.reject("A capture is already in progress");
-            return;
-        }
-        bridge.saveCall(call);
+    public void capture(final PluginCall call) {
+        bridge
+            .getActivity()
+            .runOnUiThread(
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        CameraXPreviewSession activeSession = session;
+                        if (activeSession == null || !activeSession.hasCamera()) {
+                            call.reject(ERROR_NOT_RUNNING);
+                            return;
+                        }
 
-        Integer quality = call.getInt("quality", 85);
-        // Image Dimensions - Optional
-        Integer width = call.getInt("width", 0);
-        Integer height = call.getInt("height", 0);
-        fragment.takePicture(width, height, quality);
+                        // Arguments are checked before any camera work. An omitted quality is 85;
+                        // 0 to 100 are valid; anything else is refused, never clamped.
+                        StillCaptureOptions options = StillCaptureOptions.of(
+                            call.getInt("quality", StillCaptureOptions.DEFAULT_QUALITY),
+                            call.getInt("width", 0),
+                            call.getInt("height", 0)
+                        );
+                        String invalid = options.validate();
+                        if (invalid != null) {
+                            call.reject(invalid);
+                            return;
+                        }
+
+                        // A camera is not readiness: until the preview has shown a frame there is
+                        // nothing to capture (issue #424).
+                        if (!activeSession.isPreviewReady()) {
+                            call.reject("Camera preview is not ready");
+                            return;
+                        }
+                        if (!captureCallbackId.claim(call.getCallbackId())) {
+                            call.reject("A capture is already in progress");
+                            return;
+                        }
+                        bridge.saveCall(call);
+
+                        activeSession.takePicture(options);
+                    }
+                }
+            );
     }
 
     @PluginMethod
     public void captureSample(PluginCall call) {
-        if (this.hasCamera(call) == false) {
-            call.reject("Camera is not running");
-            return;
-        }
-        if (!snapshotCallbackId.claim(call.getCallbackId())) {
-            call.reject("A capture sample is already in progress");
-            return;
-        }
-        bridge.saveCall(call);
-
-        Integer quality = call.getInt("quality", 85);
-        fragment.takeSnapshot(quality);
+        rejectUntilNextStage(call, "captureSample");
     }
 
     @SuppressLint("WrongConstant")
@@ -172,11 +171,8 @@ public class CameraPreview extends Plugin implements CameraActivity.CameraPrevie
                 new Runnable() {
                     @Override
                     public void run() {
-                        FrameLayout containerView = getBridge().getActivity().findViewById(containerViewId);
-
                         // allow orientation changes after closing camera:
                         getBridge().getActivity().setRequestedOrientation(previousOrientationRequest);
-                        getBridge().getWebView().setOnTouchListener(null);
 
                         // Settle anything still in flight so no JavaScript promise hangs forever.
                         rejectPendingCall(cameraStartCallbackId, "camera stopped before the preview was ready");
@@ -184,21 +180,13 @@ public class CameraPreview extends Plugin implements CameraActivity.CameraPrevie
                         rejectPendingCall(captureCallbackId, "camera stopped before the capture completed");
                         rejectPendingCall(snapshotCallbackId, "camera stopped before the capture sample completed");
 
-                        if (containerView != null) {
-                            ((ViewGroup) getBridge().getWebView().getParent()).removeView(containerView);
+                        CameraXPreviewSession activeSession = session;
+                        if (activeSession != null) {
+                            session = null;
+                            // Unbinds the session's own use cases and removes its container. The
+                            // calls above are settled, so nothing it does can settle one again.
+                            activeSession.close(false);
                             getBridge().getWebView().setBackgroundColor(Color.WHITE);
-                            FragmentManager fragmentManager = getActivity().getFragmentManager();
-                            FragmentTransaction fragmentTransaction = fragmentManager.beginTransaction();
-                            if (fragment != null) {
-                                fragmentTransaction.remove(fragment);
-                            }
-                            // This runnable is posted to the UI thread, so it can land after the
-                            // host activity has saved its state — commit() then throws
-                            // IllegalStateException on the UI thread, where the caller cannot
-                            // catch it. The transaction only removes the preview fragment, so
-                            // there is no state worth preserving across a process death.
-                            fragmentTransaction.commitAllowingStateLoss();
-                            fragment = null;
 
                             call.resolve();
                         } else {
@@ -211,32 +199,13 @@ public class CameraPreview extends Plugin implements CameraActivity.CameraPrevie
 
     @PluginMethod
     public void getSupportedFlashModes(PluginCall call) {
-        if (this.hasCamera(call) == false) {
-            call.reject("Camera is not running");
-            return;
-        }
-
-        Camera camera = fragment.getCamera();
-        Camera.Parameters params = camera.getParameters();
-        List<String> supportedFlashModes;
-        supportedFlashModes = params.getSupportedFlashModes();
-        JSONArray jsonFlashModes = new JSONArray();
-
-        if (supportedFlashModes != null) {
-            for (int i = 0; i < supportedFlashModes.size(); i++) {
-                jsonFlashModes.put(new String(supportedFlashModes.get(i)));
-            }
-        }
-
-        JSObject jsObject = new JSObject();
-        jsObject.put("result", jsonFlashModes);
-        call.resolve(jsObject);
+        rejectUntilNextStage(call, "getSupportedFlashModes");
     }
 
     @PluginMethod
     public void setFlashMode(PluginCall call) {
-        if (this.hasCamera(call) == false) {
-            call.reject("Camera is not running");
+        if (!hasCamera()) {
+            call.reject(ERROR_NOT_RUNNING);
             return;
         }
 
@@ -246,84 +215,25 @@ public class CameraPreview extends Plugin implements CameraActivity.CameraPrevie
             return;
         }
 
-        Camera camera = fragment.getCamera();
-        Camera.Parameters params = camera.getParameters();
-
-        List<String> supportedFlashModes;
-        supportedFlashModes = camera.getParameters().getSupportedFlashModes();
-        if (supportedFlashModes.indexOf(flashMode) > -1) {
-            params.setFlashMode(flashMode);
-        } else {
-            call.reject("Flash mode not recognised: " + flashMode);
-            return;
-        }
-
-        fragment.setCameraParameters(params);
-
-        call.resolve();
+        call.reject("setFlashMode" + STAGE_2_PLACEHOLDER);
     }
 
     @PluginMethod
     public void startRecordVideo(final PluginCall call) {
-        if (this.hasCamera(call) == false) {
-            call.reject("Camera is not running");
-            return;
-        }
-        final String filename = "videoTmp";
-        VIDEO_FILE_PATH = getActivity().getCacheDir().toString() + "/";
-
-        final String position = call.getString("position", "front");
-        final Integer width = call.getInt("width", 0);
-        final Integer height = call.getInt("height", 0);
-        final Boolean withFlash = call.getBoolean("withFlash", false);
-        final Integer maxDuration = call.getInt("maxDuration", 0);
-        // final Integer quality = call.getInt("quality", 0);
-        bridge.saveCall(call);
-        recordCallbackId = call.getCallbackId();
-
-        bridge
-            .getActivity()
-            .runOnUiThread(
-                new Runnable() {
-                    @Override
-                    public void run() {
-                        // fragment.startRecord(getFilePath(filename), position, width, height, quality, withFlash);
-                        fragment.startRecord(getFilePath(filename), position, width, height, 70, withFlash, maxDuration);
-                    }
-                }
-            );
-
-        call.resolve();
+        rejectUntilNextStage(call, "startRecordVideo");
     }
 
     @PluginMethod
     public void stopRecordVideo(PluginCall call) {
-        if (this.hasCamera(call) == false) {
-            call.reject("Camera is not running");
-            return;
-        }
-
-        System.out.println("stopRecordVideo - Callbackid=" + call.getCallbackId());
-
-        bridge.saveCall(call);
-        recordCallbackId = call.getCallbackId();
-
-        // bridge.getActivity().runOnUiThread(new Runnable() {
-        //     @Override
-        //     public void run() {
-        //         fragment.stopRecord();
-        //     }
-        // });
-
-        fragment.stopRecord();
-        // call.resolve();
+        rejectUntilNextStage(call, "stopRecordVideo");
     }
 
     @PluginMethod
     public void isCameraStarted(PluginCall call) {
-        // Reports preview readiness (a first frame was observed), not merely that a Camera object
-        // exists (issue #424).
-        boolean isCameraStarted = fragment != null && fragment.isPreviewReady();
+        // Reports preview readiness (a first frame was shown), not merely that a session exists
+        // (issue #424). False during start-up, a replacement, a pause, a failure and teardown.
+        CameraXPreviewSession activeSession = session;
+        boolean isCameraStarted = activeSession != null && activeSession.isPreviewReady();
         JSObject ret = new JSObject();
         ret.put("value", isCameraStarted);
         call.resolve(ret);
@@ -341,12 +251,7 @@ public class CameraPreview extends Plugin implements CameraActivity.CameraPrevie
 
     private void startCamera(final PluginCall call) {
         String position = call.getString("position");
-
-        if (position == null || position.isEmpty() || "rear".equals(position)) {
-            position = "back";
-        } else {
-            position = "front";
-        }
+        final boolean frontCamera = !(position == null || position.isEmpty() || "rear".equals(position));
 
         final Integer x = call.getInt("x", 0);
         final Integer y = call.getInt("y", 0);
@@ -359,18 +264,17 @@ public class CameraPreview extends Plugin implements CameraActivity.CameraPrevie
         final Boolean enableZoom = call.getBoolean("enableZoom", false);
         final Boolean disableExifHeaderStripping = call.getBoolean("disableExifHeaderStripping", true);
         final Boolean lockOrientation = call.getBoolean("lockAndroidOrientation", false);
-        final String cameraPosition = position;
         previousOrientationRequest = getBridge().getActivity().getRequestedOrientation();
 
-        // The fragment is created on the UI thread together with the container view, so a second
-        // start() can never replace the fragment of a session it is about to reject.
+        // The session is created on the UI thread together with its container view, so a second
+        // start() can never replace the session of a start it is about to reject.
         bridge
             .getActivity()
             .runOnUiThread(
                 new Runnable() {
                     @Override
                     public void run() {
-                        if (fragment != null || getBridge().getActivity().findViewById(containerViewId) != null) {
+                        if (session != null) {
                             call.reject("camera already started");
                             return;
                         }
@@ -379,78 +283,103 @@ public class CameraPreview extends Plugin implements CameraActivity.CameraPrevie
                             return;
                         }
 
-                        CameraActivity cameraActivity = new CameraActivity();
-                        cameraActivity.setEventListener(CameraPreview.this);
-                        cameraActivity.defaultCamera = cameraPosition;
-                        cameraActivity.tapToTakePicture = false;
-                        cameraActivity.dragEnabled = false;
-                        cameraActivity.tapToFocus = true;
-                        cameraActivity.disableExifHeaderStripping = disableExifHeaderStripping;
-                        cameraActivity.storeToFile = storeToFile;
-                        cameraActivity.toBack = toBack;
-                        cameraActivity.enableOpacity = enableOpacity;
-                        cameraActivity.enableZoom = enableZoom;
-
-                        DisplayMetrics metrics = getBridge().getActivity().getResources().getDisplayMetrics();
                         // lock orientation if specified in options:
                         if (lockOrientation) {
                             getBridge().getActivity().setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LOCKED);
                         }
 
-                        // offset
-                        int computedX = (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, x, metrics);
-                        int computedY = (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, y, metrics);
+                        // x, y, width, height and paddingBottom are density-independent pixels; an
+                        // omitted or zero width or height follows the WebView's parent.
+                        PreviewGeometry.Request rectangle = new PreviewGeometry.Request(x, y, width, height, paddingBottom);
+                        CameraXPreviewSession.Config config = new CameraXPreviewSession.Config(
+                            frontCamera,
+                            rectangle,
+                            storeToFile,
+                            disableExifHeaderStripping
+                        );
+                        ViewGroup parent = (ViewGroup) getBridge().getWebView().getParent();
+                        CameraXPreviewSession newSession = new CameraXPreviewSession(
+                            getBridge().getActivity(),
+                            parent,
+                            config,
+                            CameraPreview.this,
+                            null
+                        );
+                        newSession.noteIgnoredOptions(enableZoom, enableOpacity);
 
-                        // size
-                        Integer computedWidth = null;
-                        Integer computedHeight = null;
-                        int computedPaddingBottom = 0;
-
-                        if (paddingBottom != 0) {
-                            computedPaddingBottom = (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, paddingBottom, metrics);
-                        }
-
-                        if (width != 0) {
-                            computedWidth = (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, width, metrics);
-                        }
-
-                        if (height != 0) {
-                            computedHeight =
-                                (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, height, metrics) - computedPaddingBottom;
-                        }
-
-                        cameraActivity.setRect(computedX, computedY, computedWidth, computedHeight);
-
-                        FrameLayout containerView = new FrameLayout(getActivity().getApplicationContext());
-                        containerView.setId(containerViewId);
+                        // NOTE: we don't invoke call.resolve here because it must be invoked in onCameraStarted,
+                        // which fires only once the preview has shown its first frame. Resolving earlier reported
+                        // a preview that was not usable yet (issue #424). The call is saved before the session
+                        // starts, because a start can fail synchronously and must be able to reject it.
+                        bridge.saveCall(call);
+                        cameraStartCallbackId.claim(call.getCallbackId());
+                        session = newSession;
 
                         getBridge().getWebView().setBackgroundColor(Color.TRANSPARENT);
-                        ((ViewGroup) getBridge().getWebView().getParent()).addView(containerView);
+                        try {
+                            // Adds the container of the preview rectangle to the WebView's parent,
+                            // on top of the WebView.
+                            newSession.start(isHostResumed());
+                        } catch (Exception e) {
+                            Logger.error(getLogTag(), "camera preview start failed", e);
+                            session = null;
+                            newSession.close(false);
+                            getBridge().getWebView().setBackgroundColor(Color.WHITE);
+                            rejectPendingCall(
+                                cameraStartCallbackId,
+                                CameraXPreviewSession.ERROR_START_PREFIX + CaptureCoordinator.describe(e)
+                            );
+                            return;
+                        }
                         if (toBack == true) {
                             getBridge().getWebView().getParent().bringChildToFront(getBridge().getWebView());
                         }
-
-                        fragment = cameraActivity;
-
-                        FragmentManager fragmentManager = getBridge().getActivity().getFragmentManager();
-                        FragmentTransaction fragmentTransaction = fragmentManager.beginTransaction();
-                        fragmentTransaction.add(containerView.getId(), fragment);
-                        fragmentTransaction.commit();
-
-                        // NOTE: we don't invoke call.resolve here because it must be invoked in onCameraStarted,
-                        // which now fires only once the native preview has delivered its first frame. Resolving
-                        // earlier reported a preview that was not usable yet and let capture() reach a camera
-                        // that had never started previewing (issue #424).
-                        bridge.saveCall(call);
-                        cameraStartCallbackId.claim(call.getCallbackId());
                     }
                 }
             );
     }
 
+    private boolean isHostResumed() {
+        return getBridge().getActivity().getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.RESUMED);
+    }
+
     @Override
     protected void handleOnResume() {
         super.handleOnResume();
+        CameraXPreviewSession activeSession = session;
+        if (activeSession != null) {
+            activeSession.onHostResume();
+        }
+    }
+
+    @Override
+    protected void handleOnPause() {
+        super.handleOnPause();
+        CameraXPreviewSession activeSession = session;
+        if (activeSession != null) {
+            activeSession.onHostPause();
+        }
+    }
+
+    @Override
+    protected void handleOnConfigurationChanged(Configuration newConfig) {
+        super.handleOnConfigurationChanged(newConfig);
+        CameraXPreviewSession activeSession = session;
+        if (activeSession != null) {
+            activeSession.onConfigurationChanged(newConfig);
+        }
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        CameraXPreviewSession activeSession = session;
+        session = null;
+        if (activeSession != null) {
+            // Rejects whatever is still waiting, with the messages a destroyed preview has always
+            // used, and releases the camera.
+            activeSession.close(true);
+        }
+        super.handleOnDestroy();
     }
 
     @Override
@@ -466,33 +395,8 @@ public class CameraPreview extends Plugin implements CameraActivity.CameraPrevie
     }
 
     @Override
-    public void onSnapshotTaken(String originalPicture) {
-        JSObject jsObject = new JSObject();
-        jsObject.put("value", originalPicture);
-        resolvePendingCall(snapshotCallbackId, jsObject, "onSnapshotTaken");
-    }
-
-    @Override
-    public void onSnapshotTakenError(String message) {
-        rejectPendingCall(snapshotCallbackId, message);
-    }
-
-    @Override
-    public void onFocusSet(int pointX, int pointY) {}
-
-    @Override
-    public void onFocusSetError(String message) {}
-
-    @Override
-    public void onBackButton() {}
-
-    @Override
     public void onCameraStarted() {
-        if (fragment != null && fragment.toBack) {
-            setupBroadcast();
-        }
-
-        // Reached only once the native preview delivered its first frame (issue #424).
+        // Reached only once the preview showed its first frame (issue #424).
         PluginCall pluginCall = consumePendingCall(cameraStartCallbackId);
         if (pluginCall == null) {
             Logger.debug(getLogTag(), "camera preview became ready with no pending start call");
@@ -504,7 +408,7 @@ public class CameraPreview extends Plugin implements CameraActivity.CameraPrevie
 
     @Override
     public void onCameraFlipped() {
-        // Reached only once the switched-in camera's preview delivered its first frame.
+        // Reached only once the switched-in camera's preview showed its first frame.
         PluginCall pluginCall = consumePendingCall(cameraFlipCallbackId);
         if (pluginCall == null) {
             Logger.debug(getLogTag(), "camera flip completed with no pending flip call");
@@ -536,25 +440,17 @@ public class CameraPreview extends Plugin implements CameraActivity.CameraPrevie
         bridge.releaseCall(pluginCall);
     }
 
-    @Override
-    public void onStartRecordVideo() {}
-
-    @Override
-    public void onStartRecordVideoError(String message) {
-        bridge.getSavedCall(recordCallbackId).reject(message);
-    }
-
-    @Override
-    public void onStopRecordVideo(String file) {
-        PluginCall pluginCall = bridge.getSavedCall(recordCallbackId);
-        JSObject jsObject = new JSObject();
-        jsObject.put("videoFilePath", file);
-        pluginCall.resolve(jsObject);
-    }
-
-    @Override
-    public void onStopRecordVideoError(String error) {
-        bridge.getSavedCall(recordCallbackId).reject(error);
+    /**
+     * Rejects a method that the next migration stage adds. Without a running camera it rejects as
+     * it always has; with one, the message names the method and the stage, so a caller can tell a
+     * missing feature of this build from a failure.
+     */
+    private void rejectUntilNextStage(PluginCall call, String method) {
+        if (!hasCamera()) {
+            call.reject(ERROR_NOT_RUNNING);
+            return;
+        }
+        call.reject(method + STAGE_2_PLACEHOLDER);
     }
 
     /**
@@ -591,56 +487,8 @@ public class CameraPreview extends Plugin implements CameraActivity.CameraPrevie
         bridge.releaseCall(call);
     }
 
-    private boolean hasView(PluginCall call) {
-        if (fragment == null) {
-            return false;
-        }
-
-        return true;
-    }
-
-    private boolean hasCamera(PluginCall call) {
-        if (this.hasView(call) == false) {
-            return false;
-        }
-
-        if (fragment.getCamera() == null) {
-            return false;
-        }
-
-        return true;
-    }
-
-    private String getFilePath(String filename) {
-        String fileName = filename;
-
-        int i = 1;
-
-        while (new File(VIDEO_FILE_PATH + fileName + VIDEO_FILE_EXTENSION).exists()) {
-            // Add number suffix if file exists
-            fileName = filename + '_' + i;
-            i++;
-        }
-
-        return VIDEO_FILE_PATH + fileName + VIDEO_FILE_EXTENSION;
-    }
-
-    private void setupBroadcast() {
-        /** When touch event is triggered, relay it to camera view if needed so it can support pinch zoom */
-
-        getBridge().getWebView().setClickable(true);
-        getBridge()
-            .getWebView()
-            .setOnTouchListener(
-                new View.OnTouchListener() {
-                    @Override
-                    public boolean onTouch(View v, MotionEvent event) {
-                        if (fragment != null && fragment.toBack && fragment.frameContainerLayout != null) {
-                            fragment.frameContainerLayout.dispatchTouchEvent(event);
-                        }
-                        return false;
-                    }
-                }
-            );
+    private boolean hasCamera() {
+        CameraXPreviewSession activeSession = session;
+        return activeSession != null && activeSession.hasCamera();
     }
 }

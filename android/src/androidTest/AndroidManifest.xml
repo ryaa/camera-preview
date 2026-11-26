@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Manifest of the instrumented tests only. The camera permission is declared here, for the test APK,
+  and not in the library manifest: a consumer of the plugin declares its own permissions.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.CAMERA" />
+
+    <uses-feature
+        android:name="android.hardware.camera.any"
+        android:required="false" />
+
+    <application>
+        <!--
+          A bare activity that hosts a camera session without Capacitor or a WebView. It is held in
+          portrait so that the tests do not depend on how the device happens to be turned; a turn
+          of the display is simulated through the session's rotation seam, and real turns are
+          exercised by the example app's end-to-end run.
+        -->
+        <activity
+            android:name="com.ahm.capacitor.camera.preview.SessionHostActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|density|uiMode"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:theme="@android:style/Theme.NoTitleBar" />
+    </application>
+
+</manifest>

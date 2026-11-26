@@ -6,17 +6,19 @@ package com.ahm.capacitor.camera.preview;
  *
  * <p>Two plugin calls wait on a first preview frame: {@code start()} on the initial session, and
  * {@code flip()} on the session created for the switched-in camera. Both are announced through the
- * same {@link Preview.PreviewStateListener} callbacks, so the event must carry the session id and
+ * same readiness and failure events of a preview session, so the event must carry the session id and
  * this router must map it back to the operation that is waiting for it. Inferring the target from
  * "whichever callback-id slot happens to be non-empty" is what allowed a flip to consume the start
  * call, and a stale session to settle a live one.
  *
  * <p>Each operation is registered against exactly one session id. An event for any other session -
- * a released camera, a replaced lifecycle, a fragment that has gone away - settles nothing.
+ * a released camera, a replaced lifecycle, a session that has gone away - settles nothing. When the
+ * backend itself replaces the session an operation waits on, the registration is moved to the
+ * replacement with {@link #transfer(long, long)}; it is still exactly one id at any moment.
  *
  * <p>The router also owns flip admission, because "another flip is already pending" is the same
  * piece of state. All methods are synchronized and never call out, so they cannot deadlock against
- * the Android UI or Camera1 callback threads.
+ * the Android UI or camera callback threads.
  */
 class PreviewOperationRouter {
 
@@ -104,6 +106,36 @@ class PreviewOperationRouter {
         }
         if (session == startSession) {
             startSession = NO_SESSION;
+            return Operation.START;
+        }
+        return Operation.NONE;
+    }
+
+    /**
+     * Moves the operation waiting on {@code from} to {@code to}, for a session the plugin replaced
+     * itself: a further surface request, the fallback to the reduced use-case set during a bind, or
+     * a viewport rebind while {@code start()} or {@code flip()} is still pending.
+     *
+     * <p>The caller did nothing that invalidates its call, so the call follows the replacement
+     * instead of being rejected. The invariant "one operation, one session id" is kept: the id
+     * changes atomically, and an event that still carries {@code from} afterwards settles nothing.
+     * Replacement by the caller or the lifecycle (pause, stop, destruction) is not a transfer; those
+     * use {@link #consumeStart()} and {@link #consumeFlip()}.
+     *
+     * @return the operation that moved, or {@link Operation#NONE} when nothing was waiting on
+     *         {@code from}, when either id is {@link #NO_SESSION}, or when both ids are equal - in
+     *         which case nothing changes
+     */
+    synchronized Operation transfer(long from, long to) {
+        if (from == NO_SESSION || to == NO_SESSION || from == to) {
+            return Operation.NONE;
+        }
+        if (from == flipSession) {
+            flipSession = to;
+            return Operation.FLIP;
+        }
+        if (from == startSession) {
+            startSession = to;
             return Operation.START;
         }
         return Operation.NONE;

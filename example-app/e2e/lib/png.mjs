@@ -1,7 +1,7 @@
 // Decodes the PNG that `adb exec-out screencap -p` produces (8-bit, non-interlaced, RGB or RGBA) with
 // node:zlib only, and offers the few pixel measurements the baseline needs. Screenshots are the one
 // source of truth for where a native preview really is on screen.
-import { inflateSync } from 'node:zlib';
+import { deflateSync, inflateSync } from 'node:zlib';
 
 export function decodePng(bytes) {
   if (bytes.readUInt32BE(0) !== 0x89504e47) {
@@ -66,6 +66,73 @@ export function decodePng(bytes) {
     return [pixels[index], pixels[index + 1], pixels[index + 2]];
   };
   return { width, height, at };
+}
+
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(bytes) {
+  let crc = 0xffffffff;
+  for (let index = 0; index < bytes.length; index++) {
+    crc = CRC_TABLE[(crc ^ bytes[index]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function chunk(type, body) {
+  const head = Buffer.alloc(8);
+  head.writeUInt32BE(body.length, 0);
+  head.write(type, 4, 'latin1');
+  const tail = Buffer.alloc(4);
+  tail.writeUInt32BE(crc32(Buffer.concat([head.subarray(4), body])), 0);
+  return Buffer.concat([head, body, tail]);
+}
+
+/**
+ * Encodes an image - anything with `width`, `height` and `at(x, y) -> [r, g, b]` - as an 8-bit RGB
+ * PNG. Used to keep the part of a screenshot that a check looked at, and to write the test scene.
+ */
+export function encodePng(image) {
+  const { width, height } = image;
+  const stride = width * 3 + 1;
+  const raw = Buffer.alloc(stride * height);
+  for (let y = 0; y < height; y++) {
+    let offset = y * stride + 1;
+    for (let x = 0; x < width; x++) {
+      const [r, g, b] = image.at(x, y);
+      raw[offset++] = r;
+      raw[offset++] = g;
+      raw[offset++] = b;
+    }
+  }
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0);
+  header.writeUInt32BE(height, 4);
+  header.set([8, 2, 0, 0, 0], 8);
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk('IHDR', header),
+    chunk('IDAT', deflateSync(raw, { level: 6 })),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+/** The part of an image inside `box` ({ left, top, width, height }), as an image of its own. */
+export function cropImage(image, box) {
+  return {
+    width: box.width,
+    height: box.height,
+    at: (x, y) => image.at(box.left + x, box.top + y),
+  };
 }
 
 const near = (a, b, tolerance) =>

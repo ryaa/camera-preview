@@ -1,7 +1,8 @@
 // Collects check results and the comparable snapshot of one run, and writes them as JSON and Markdown.
 //
 // Status vocabulary: passed · failed · blocked (the environment prevented the check) · not run ·
-// unsupported (the platform does not offer the feature).
+// unsupported (the platform does not offer the feature) · changed (the check failed in a way an
+// expected-change manifest names; only a run that is given such a manifest produces it).
 //
 // Check types:
 //   baseline      behaviour of the current implementation that a replacement must reproduce, or
@@ -20,11 +21,12 @@ export function createReport({ kind, title }) {
 
   const add = (entry) => {
     checks.push(entry);
-    const mark = { passed: 'ok  ', failed: 'FAIL', blocked: 'blkd', 'not run': 'skip', unsupported: 'n/a ' }[entry.status];
+    const mark = { passed: 'ok  ', failed: 'FAIL', blocked: 'blkd', 'not run': 'skip', unsupported: 'n/a ', changed: 'chg ' }[entry.status];
     console.log(`  ${mark} ${entry.id} — ${entry.title}${entry.status === 'failed' ? `\n         actual: ${JSON.stringify(entry.actual)}` : ''}`);
   };
 
   return {
+    title,
     /** Records a check. `pass` decides passed/failed; `type` defaults to "baseline". */
     check({ id, title, pass, type = 'baseline', expected, actual, ref }) {
       add({ id, title, type, status: pass ? 'passed' : 'failed', expected, actual, ref });
@@ -44,6 +46,19 @@ export function createReport({ kind, title }) {
     snapshot: () => snapshot,
     checks: () => checks,
     failed: () => checks.filter((check) => check.status === 'failed'),
+    /**
+     * Marks a failed check as an expected change: it differs from the reference backend in a way
+     * that was written down beforehand. The observation stays; `decision` says which entry names it.
+     */
+    markChanged(id, decision) {
+      const check = checks.find((candidate) => candidate.id === id && candidate.status === 'failed');
+      if (check) {
+        check.status = 'changed';
+        check.decision = decision;
+        console.log(`  chg  ${id} — expected change (${decision})`);
+      }
+      return !!check;
+    },
 
     write(outDir, extra = {}) {
       mkdirSync(outDir, { recursive: true });
@@ -83,7 +98,7 @@ export function createReport({ kind, title }) {
       lines.push('', '| Status | Type | Check | Title | Observed | Reference |', '|---|---|---|---|---|---|');
       for (const check of checks) {
         lines.push(
-          `| ${check.status} | ${check.type} | ${check.id} | ${cell(check.title)} | ${cell(check.actual ?? check.reason)} | ${cell(check.ref)} |`,
+          `| ${check.status}${check.decision ? ` (${check.decision})` : ''} | ${check.type} | ${check.id} | ${cell(check.title)} | ${cell(check.actual ?? check.reason)} | ${cell(check.ref)} |`,
         );
       }
       if (notes.length > 0) {

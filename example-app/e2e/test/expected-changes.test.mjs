@@ -1,0 +1,384 @@
+// Tests of the expected-change classification (e2e/lib/expected-changes.mjs). Run with: npm run test:e2e
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { classifyChecks, classifyDifferences, loadManifest, renderMarkdown, totalsByDecision, validateManifest } from '../lib/expected-changes.mjs';
+import { diffJson } from '../lib/report.mjs';
+
+const DEVICE = 'api00-1x1-1dpi';
+
+const manifest = () => ({
+  decisions: { D1: 'a capture shows the preview rectangle', D17: 'quality outside 0–100 rejects', S3: 'added by the next stage' },
+  temporary: ['S3'],
+  rules: [
+    {
+      id: 'placeholder-error',
+      decision: 'S3',
+      path: '^[^.]+\\.captureSample\\.error$',
+      expected: { absent: true },
+      actual: { equals: 'captureSample is not available in this build (migration stage 2)' },
+    },
+    { id: 'placeholder-outcome', decision: 'S3', path: '^[^.]+\\.captureSample\\.outcome$', expected: { equals: 'resolved' }, actual: { equals: 'rejected' } },
+    { id: 'quality-message', decision: 'D17', path: '^H\\.capture:quality-(101|-1)\\.error$', actual: { equals: 'quality must be between 0 and 100' } },
+  ],
+  devices: {
+    [DEVICE]: { values: [{ decision: 'D1', path: 'A.capture.image.encoded', expected: '1024x768', actual: '1280x574' }] },
+  },
+  checks: [{ id: 'A/sample-jpeg', decision: 'S3', actual: { matches: 'migration stage 2' } }],
+});
+
+const RECORDED = {
+  A: { capture: { outcome: 'resolved', image: { encoded: '1024x768' } }, captureSample: { outcome: 'resolved' } },
+  H: { 'capture:quality-101': { outcome: 'rejected', error: 'failed to take picture: RuntimeException: setParameters failed' } },
+};
+const EXPECTED_RUN = {
+  A: {
+    capture: { outcome: 'resolved', image: { encoded: '1280x574' } },
+    captureSample: { outcome: 'rejected', error: 'captureSample is not available in this build (migration stage 2)' },
+  },
+  H: { 'capture:quality-101': { outcome: 'rejected', error: 'quality must be between 0 and 100' } },
+};
+const clone = (value) => JSON.parse(JSON.stringify(value));
+
+describe('validateManifest', () => {
+  it('accepts a complete manifest', () => {
+    assert.deepEqual(validateManifest(manifest()), []);
+  });
+
+  it('refuses an entry whose decision is not listed', () => {
+    const broken = manifest();
+    broken.rules[0].decision = 'D99';
+    broken.checks[0].decision = undefined;
+
+    const problems = validateManifest(broken);
+
+    assert.equal(problems.length, 2);
+    assert.match(problems[0], /rules\[0\].*D99/);
+    assert.match(problems[1], /checks\[0\]/);
+  });
+
+  it('refuses a rule that is not anchored, or that constrains no value', () => {
+    const broken = manifest();
+    broken.rules[0].path = 'captureSample';
+    delete broken.rules[2].actual;
+
+    const problems = validateManifest(broken);
+
+    assert.ok(problems.some((problem) => /rules\[0\].*anchored/.test(problem)));
+    assert.ok(problems.some((problem) => /rules\[2\].*constrain/.test(problem)));
+  });
+
+  it('refuses duplicate paths, duplicate ids and a value that does not change', () => {
+    const broken = manifest();
+    broken.devices[DEVICE].values.push({ decision: 'D1', path: 'A.capture.image.encoded', expected: 'x', actual: 'x' });
+    broken.checks.push({ id: 'A/sample-jpeg', decision: 'S3' });
+    broken.rules.push({ ...broken.rules[0] });
+
+    const problems = validateManifest(broken).join('\n');
+
+    assert.match(problems, /values\[1\]: every value needs its own path/);
+    assert.match(problems, /values\[1\]: the old and the new value are the same/);
+    assert.match(problems, /checks\[1\].*own id/);
+    assert.match(problems, /rules\[3\].*own id/);
+  });
+
+  it('refuses a rule whose path begins with a wildcard: "any error anywhere" names nothing', () => {
+    for (const path of ['^.+\\.error$', '^.*\\.error$', '^(.+)\\.error$']) {
+      const broken = manifest();
+      broken.rules[0].path = path;
+
+      const problems = validateManifest(broken);
+
+      assert.equal(problems.length, 1, path);
+      assert.match(problems[0], /rules\[0\].*must begin with the case or the call/);
+    }
+  });
+
+  it('refuses a manifest without decisions', () => {
+    assert.deepEqual(validateManifest({ rules: [] }), ['the manifest has no "decisions"']);
+  });
+});
+
+describe('classifyDifferences', () => {
+  it('names every intended difference by its decision', () => {
+    const result = classifyDifferences(diffJson(RECORDED, EXPECTED_RUN), manifest(), DEVICE);
+
+    assert.deepEqual(result.unmatched, []);
+    assert.deepEqual(result.missing, []);
+    assert.deepEqual(
+      result.matched.map((entry) => `${entry.path} -> ${entry.decision}`).sort(),
+      [
+        'A.capture.image.encoded -> D1',
+        'A.captureSample.error -> S3',
+        'A.captureSample.outcome -> S3',
+        'H.capture:quality-101.error -> D17',
+      ],
+    );
+  });
+
+  it('reports a difference nobody named as unmatched', () => {
+    const run = clone(EXPECTED_RUN);
+    run.A.capture.outcome = 'rejected';
+
+    const result = classifyDifferences(diffJson(RECORDED, run), manifest(), DEVICE);
+
+    assert.deepEqual(result.unmatched.map((entry) => entry.path), ['A.capture.outcome']);
+  });
+
+  it('does not accept a named path that changed to another value', () => {
+    const run = clone(EXPECTED_RUN);
+    run.A.capture.image.encoded = '1280x720';
+
+    const result = classifyDifferences(diffJson(RECORDED, run), manifest(), DEVICE);
+
+    assert.equal(result.unmatched.length, 1);
+    assert.equal(result.unmatched[0].path, 'A.capture.image.encoded');
+    assert.deepEqual(result.unmatched[0].manifest, { expected: '1024x768', actual: '1280x574', decision: 'D1' });
+    assert.deepEqual(result.missing, []);
+  });
+
+  it('does not accept a placeholder path that rejects with another message', () => {
+    const run = clone(EXPECTED_RUN);
+    run.A.captureSample.error = 'NullPointerException';
+
+    const result = classifyDifferences(diffJson(RECORDED, run), manifest(), DEVICE);
+
+    assert.deepEqual(result.unmatched.map((entry) => entry.path), ['A.captureSample.error']);
+  });
+
+  it('reports a named change that did not happen as missing', () => {
+    const run = clone(EXPECTED_RUN);
+    run.A.capture.image.encoded = '1024x768';
+
+    const result = classifyDifferences(diffJson(RECORDED, run), manifest(), DEVICE);
+
+    assert.deepEqual(result.missing.map((entry) => entry.path), ['A.capture.image.encoded']);
+    assert.deepEqual(result.unmatched, []);
+  });
+
+  it('uses only the values of the device it is asked about', () => {
+    const result = classifyDifferences(diffJson(RECORDED, EXPECTED_RUN), manifest(), 'api99-other');
+
+    assert.deepEqual(result.unmatched.map((entry) => entry.path), ['A.capture.image.encoded']);
+    assert.deepEqual(result.missing, []);
+  });
+
+  it('treats a value that is left out as "not present"', () => {
+    const withRemoval = manifest();
+    withRemoval.devices[DEVICE].values.push({ decision: 'S3', path: 'A.captureSample.image', expected: { kind: 'base64' } });
+    const recorded = clone(RECORDED);
+    recorded.A.captureSample.image = { kind: 'base64' };
+
+    const result = classifyDifferences(diffJson(recorded, EXPECTED_RUN), withRemoval, DEVICE);
+
+    assert.deepEqual(result.unmatched, []);
+    assert.ok(result.matched.some((entry) => entry.path === 'A.captureSample.image' && entry.by === 'value'));
+  });
+});
+
+describe('classifyChecks', () => {
+  const checks = (overrides = {}) => [
+    { id: 'A/ready-after-start', status: 'passed' },
+    { id: 'A/sample-jpeg', status: 'failed', actual: 'captureSample is not available in this build (migration stage 2)', ...overrides },
+    { id: 'snapshot', status: 'failed' },
+  ];
+
+  it('names a listed failure as changed and ignores the ids judged elsewhere', () => {
+    const result = classifyChecks(checks(), manifest(), ['snapshot']);
+
+    assert.deepEqual(result.changed.map((entry) => `${entry.id} -> ${entry.decision}`), ['A/sample-jpeg -> S3']);
+    assert.deepEqual(result.unexpected, []);
+    assert.deepEqual(result.missing, []);
+  });
+
+  it('reports a failure nobody listed', () => {
+    const result = classifyChecks([...checks(), { id: 'K/ready-again-after-resume', status: 'failed', actual: false }], manifest(), ['snapshot']);
+
+    assert.deepEqual(result.unexpected.map((entry) => entry.id), ['K/ready-again-after-resume']);
+  });
+
+  it('does not accept a listed failure with another observation', () => {
+    const result = classifyChecks(checks({ actual: 'the app process ended' }), manifest(), ['snapshot']);
+
+    assert.deepEqual(result.changed, []);
+    assert.deepEqual(result.unexpected.map((entry) => entry.id), ['A/sample-jpeg']);
+  });
+
+  it('never counts a blocked or skipped check as changed or passed', () => {
+    const result = classifyChecks(
+      [
+        { id: 'A/sample-jpeg', status: 'blocked' },
+        { id: 'I/default-is-rear', status: 'not run' },
+      ],
+      manifest(),
+    );
+
+    assert.deepEqual(result.changed, []);
+    assert.deepEqual(result.unexpected.map((entry) => `${entry.id}: ${entry.status}`), ['A/sample-jpeg: blocked', 'I/default-is-rear: not run']);
+  });
+
+  it('reports a listed check that passed, or that the run does not have, as missing', () => {
+    const passed = classifyChecks(checks({ status: 'passed' }), manifest(), ['snapshot']);
+    assert.deepEqual(passed.missing.map((entry) => entry.id), ['A/sample-jpeg']);
+
+    const absent = classifyChecks([{ id: 'A/ready-after-start', status: 'passed' }], manifest());
+    assert.deepEqual(absent.missing.map((entry) => entry.reason), ['the run has no check with this id']);
+  });
+});
+
+describe('totals and report', () => {
+  it('counts differences and checks per decision and marks the temporary ones', () => {
+    const differences = classifyDifferences(diffJson(RECORDED, EXPECTED_RUN), manifest(), DEVICE);
+    const checks = classifyChecks([{ id: 'A/sample-jpeg', status: 'failed', actual: 'migration stage 2' }], manifest());
+
+    const totals = totalsByDecision(manifest(), differences.matched, checks.changed);
+
+    assert.deepEqual(
+      Object.fromEntries(Object.entries(totals).map(([id, total]) => [id, [total.differences, total.checks, total.temporary]])),
+      { D1: [1, 0, false], S3: [2, 1, true], D17: [1, 0, false] },
+    );
+  });
+
+  it('renders the totals first and lists every item, including the unmatched ones', () => {
+    const run = clone(EXPECTED_RUN);
+    run.A.capture.outcome = 'rejected';
+    const differences = classifyDifferences(diffJson(RECORDED, run), manifest(), DEVICE);
+    const checks = classifyChecks([{ id: 'A/sample-jpeg', status: 'failed', actual: 'migration stage 2' }], manifest());
+
+    const text = renderMarkdown({
+      title: 'Example',
+      snapshotName: 'e2e/baseline/x.json',
+      deviceKey: DEVICE,
+      manifestName: 'm.json',
+      manifest: manifest(),
+      differences,
+      checks,
+    });
+
+    assert.match(text, /Differences from the snapshot: 5 — 4 named by the manifest, \*\*1 not named \(regressions\)\*\*/);
+    assert.match(text, /\| S3 \| temporary \(next stage removes it\) \| 2 \| 1 \|/);
+    assert.match(text, /## Differences not named by the manifest \(1\)\n\n\| Path/);
+    assert.match(text, /\| A\.capture\.outcome \| resolved \| rejected \|/);
+    assert.ok(text.indexOf('## Totals by decision') < text.indexOf('## Differences not named'));
+  });
+});
+
+// The manifest that judges the CameraX backend at migration stage 2, as it is checked in. A rule in
+// it must accept a placeholder rejection only where that method was called and only with that
+// method's own message.
+describe('the stage 2 manifest (e2e/expected-changes/android-camerax-stage2.json)', () => {
+  const STAGE2 = loadManifest(join(dirname(fileURLToPath(import.meta.url)), '..', 'expected-changes', 'android-camerax-stage2.json'));
+  const METHODS = ['captureSample', 'getSupportedFlashModes', 'setFlashMode', 'setOpacity', 'startRecordVideo', 'stopRecordVideo'];
+  const placeholder = (method) => `${method} is not available in this build (migration stage 2)`;
+  const NO_DEVICE = 'api00-1x1-1dpi';
+  const sort = (differences) => classifyDifferences(differences, STAGE2, NO_DEVICE);
+
+  it('accepts each deferred method’s own message on that method’s own path', () => {
+    const differences = METHODS.flatMap((method) => [
+      { path: `A.${method}.error`, actual: placeholder(method) },
+      { path: `H.${method}:some-variant.error`, expected: 'an old Camera1 message', actual: placeholder(method) },
+    ]);
+
+    const { matched, unmatched } = sort(differences);
+
+    assert.deepEqual(unmatched, []);
+    assert.equal(matched.length, 12);
+    assert.deepEqual([...new Set(matched.map((entry) => entry.decision))], ['S3']);
+    assert.deepEqual(
+      [...new Set(matched.map((entry) => entry.by))].sort(),
+      METHODS.map((method) => `rule placeholder-message-${method}`).sort(),
+    );
+  });
+
+  it('does not accept another deferred method’s message on a placeholder path (B.captureSample.error naming setFlashMode)', () => {
+    const reviewed = sort([{ path: 'B.captureSample.error', actual: placeholder('setFlashMode') }]);
+    assert.equal(reviewed.matched.length, 0);
+    assert.deepEqual(reviewed.unmatched, [{ path: 'B.captureSample.error', actual: placeholder('setFlashMode') }]);
+
+    // The same for every pair of methods.
+    for (const called of METHODS) {
+      for (const named of METHODS.filter((method) => method !== called)) {
+        const { matched, unmatched } = sort([{ path: `A.${called}.error`, actual: placeholder(named) }]);
+        assert.equal(matched.length, 0, `${called} rejecting with the message of ${named}`);
+        assert.equal(unmatched.length, 1, `${called} rejecting with the message of ${named}`);
+      }
+    }
+  });
+
+  it('does not accept a placeholder message on the path of an implemented call (K.capture:resumed.error naming setOpacity)', () => {
+    const reviewed = sort([{ path: 'K.capture:resumed.error', actual: placeholder('setOpacity') }]);
+    assert.equal(reviewed.matched.length, 0);
+    assert.equal(reviewed.unmatched.length, 1);
+
+    for (const call of ['start', 'stop', 'flip', 'capture', 'capture:resumed', 'isCameraStarted', 'start:second']) {
+      for (const method of METHODS) {
+        const { matched, unmatched } = sort([{ path: `K.${call}.error`, actual: placeholder(method) }]);
+        assert.equal(matched.length, 0, `${call} rejecting with the placeholder of ${method}`);
+        assert.equal(unmatched.length, 1, `${call} rejecting with the placeholder of ${method}`);
+      }
+    }
+  });
+
+  it('does not accept a message that only resembles the placeholder', () => {
+    for (const actual of [
+      'captureSample is not available in this build (migration stage 3)',
+      'captureSample is not available in this build (migration stage 2) ',
+      'failed: captureSample is not available in this build (migration stage 2)',
+      'captureSample is not available',
+      null,
+    ]) {
+      const { matched } = sort([{ path: 'A.captureSample.error', actual }]);
+      assert.equal(matched.length, 0, JSON.stringify(actual));
+    }
+  });
+
+  it('accepts the named nested cases only with the message of the method that was called there', () => {
+    const lab = [
+      'J.overlapping-sample.groups.0.calls.0.error',
+      'J.overlapping-sample.groups.0.calls.1.error',
+      'J.capture-with-sample.groups.0.calls.1.error',
+    ];
+    assert.equal(sort(lab.map((path) => ({ path, actual: placeholder('captureSample') }))).matched.length, 3);
+    assert.equal(sort([{ path: 'R3.second-startRecordVideo.error', actual: placeholder('startRecordVideo') }]).matched.length, 1);
+
+    for (const path of lab) {
+      assert.equal(sort([{ path, actual: placeholder('setOpacity') }]).matched.length, 0, path);
+    }
+    assert.equal(sort([{ path: 'R3.second-startRecordVideo.error', actual: placeholder('stopRecordVideo') }]).matched.length, 0);
+    // The capture of "capture with sample" is an implemented call: its error is never expected.
+    assert.equal(sort([{ path: 'J.capture-with-sample.groups.0.calls.0.error', actual: placeholder('captureSample') }]).matched.length, 0);
+    // Nor is any other position in the lab.
+    assert.equal(sort([{ path: 'J.overlapping-capture.groups.0.calls.1.error', actual: placeholder('captureSample') }]).matched.length, 0);
+    assert.equal(sort([{ path: 'J.overlapping-sample.groups.1.calls.0.error', actual: placeholder('captureSample') }]).matched.length, 0);
+  });
+
+  it('has no rule that accepts an error on a path it does not name', () => {
+    for (const rule of STAGE2.rules) {
+      assert.doesNotMatch(rule.path, /^\^\(?\.[+*]/, rule.id);
+      if (/error\$$/.test(rule.path)) {
+        assert.ok(rule.actual && 'equals' in rule.actual, `${rule.id}: an error is accepted only with its exact text`);
+      }
+    }
+  });
+
+  it('accepts a listed check only with that check’s own observation', () => {
+    const failed = (id, actual) => classifyChecks([{ id, status: 'failed', actual }], STAGE2).changed.length;
+
+    assert.equal(failed('A/sample-jpeg', placeholder('captureSample')), 1);
+    assert.equal(failed('A/sample-jpeg', placeholder('setFlashMode')), 0);
+    assert.equal(failed('M/unknown-mode-rejected', placeholder('setFlashMode')), 1);
+    assert.equal(failed('M/unknown-mode-rejected', placeholder('setOpacity')), 0);
+    assert.equal(failed('R/stop-returns-path', placeholder('stopRecordVideo')), 1);
+    assert.equal(failed('R/stop-returns-path', placeholder('startRecordVideo')), 0);
+    assert.equal(failed('L1/set-opacity-never-settles', { outcome: 'rejected', error: placeholder('setOpacity') }), 1);
+    assert.equal(failed('L1/set-opacity-never-settles', { outcome: 'rejected', error: `x ${placeholder('setOpacity')}` }), 0);
+    assert.equal(failed('R/start-resolves-immediately', { outcome: 'rejected', error: placeholder('startRecordVideo'), ms: 12 }), 1);
+    assert.equal(failed('R/start-resolves-immediately', { outcome: 'rejected', error: placeholder('stopRecordVideo'), ms: 12 }), 0);
+    // getSupportedFlashModes() rejected: the check has no result to show at all.
+    assert.equal(failed('A/flash-modes', undefined), 1);
+    assert.equal(failed('A/flash-modes', ['off']), 0);
+  });
+});

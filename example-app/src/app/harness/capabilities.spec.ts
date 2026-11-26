@@ -1,6 +1,8 @@
 import {
+  ANDROID_STAGE_2,
   COVERAGE_ITEMS,
   METHOD_NAMES,
+  type MethodName,
   coverageIdsForCall,
   coverageItem,
   isExpectedUnsupported,
@@ -82,8 +84,41 @@ describe('capabilities', () => {
     expect(isExpectedUnsupported('isCameraStarted', 'android')).toBeFalse();
     expect(isExpectedUnsupported('capture', 'web')).toBeFalse();
     // Partial support is not "unsupported": a rejection there is a real failure.
-    expect(isExpectedUnsupported('setOpacity', 'android')).toBeFalse();
+    expect(isExpectedUnsupported('captureSample', 'web')).toBeFalse();
     expect(isExpectedUnsupported('stopRecordVideo', 'ios')).toBeFalse();
+  });
+
+  it('describes Android at migration stage 2: five methods work, six reject by design', () => {
+    const working: MethodName[] = ['start', 'stop', 'isCameraStarted', 'flip', 'capture'];
+    const rejecting: MethodName[] = [
+      'captureSample',
+      'getSupportedFlashModes',
+      'setFlashMode',
+      'setOpacity',
+      'startRecordVideo',
+      'stopRecordVideo',
+    ];
+    expect([...working, ...rejecting].sort()).toEqual([...METHOD_NAMES].sort());
+
+    for (const method of working) {
+      expect(supportFor(method, 'android').level).withContext(method).toBe('supported');
+      expect(isExpectedUnsupported(method, 'android')).withContext(method).toBeFalse();
+    }
+    for (const method of rejecting) {
+      // A rejection of these is the build's stated limitation, not a failure of the run.
+      expect(isExpectedUnsupported(method, 'android')).withContext(method).toBeTrue();
+      expect(supportFor(method, 'android').note).withContext(method).toContain(ANDROID_STAGE_2);
+    }
+    // Their options are marked with the method; the options of the working methods are not.
+    for (const item of COVERAGE_ITEMS.filter((entry) => entry.kind === 'call-option')) {
+      const ownMethod = item.id.split('.')[0] as MethodName;
+      expect(item.support.android.level === 'unsupported').withContext(item.id).toBe(rejecting.includes(ownMethod));
+    }
+    // Accepted, without effect until the next stage.
+    expect(supportFor('start.enableOpacity', 'android').level).toBe('partial');
+    expect(supportFor('start.enableZoom', 'android').level).toBe('partial');
+    // The footer option now applies without a height as well.
+    expect(supportFor('start.paddingBottom', 'android').level).toBe('supported');
   });
 
   it('marks the method and each option key that was sent as exercised', () => {

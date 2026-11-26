@@ -14,6 +14,7 @@
     "lint": "ng lint",
     "e2e:web": "node e2e/web-smoke.mjs",
     "e2e:android": "node e2e/android-baseline.mjs",
+    "e2e:android:camerax": "node e2e/android-camerax.mjs",
     "e2e:ios": "node e2e/ios-smoke.mjs",
     "build:dev": "npm run clear:cache && ionic build --configuration development",
     "build:dev:sync": "npm run clear:cache && ionic build --configuration development && cap sync --inline",

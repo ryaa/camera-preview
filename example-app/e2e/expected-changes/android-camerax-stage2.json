@@ -1,0 +1,924 @@
+{
+ "title": "Android CameraX backend, migration stage 2",
+ "comment": [
+  "Judges the CameraX backend at migration stage 2 against the recorded Camera1 snapshots in e2e/baseline/, which are not modified.",
+  "Every difference and every check that no longer passes is named here with the decision or correction it implements.",
+  "Entries under a decision listed in \"temporary\" describe a limitation of this intermediate stage; the stage that removes the limitation removes the entries.",
+  "Design references: review-artifacts of the migration, design revision 3 (decisions D…, corrections C…).",
+  "A rule names the method or the case it applies to and the exact message: a placeholder message on any other path, or another method's message on a placeholder path, is not an expected change."
+ ],
+ "backendMarker": "backend=camerax stage=2",
+ "decisions": {
+  "D1": "capture() returns the part of the camera frame that the preview rectangle shows: same aspect and framing as the preview. The still stream is chosen under the default ceiling of 2 097 152 pixels (design revision 3, B.2/B.3), so dimensions differ from the size Camera1 picked.",
+  "D11a": "capture() width and height: the picture fits inside both, orientation-agnostic, with the preview framing, never enlarged; one dimension alone, zero or a negative value means none.",
+  "D11b-stage2": "Temporary: a size request larger than the visible part of the current still stream is capped there. Stage 3 adds the on-demand larger still stream.",
+  "D14": "Normalised output (disableExifHeaderStripping: false) carries no EXIF segment, uniformly. Camera1 kept the EXIF block when neither rotation nor mirroring was needed.",
+  "D17": "An integer quality outside 0–100 rejects with \"quality must be between 0 and 100\" before any camera work; nothing is clamped.",
+  "C2": "paddingBottom applies also when height is omitted: the preview rectangle ends that far above the bottom edge.",
+  "C3": "The front camera's EXIF-preserving capture carries the orientation of its own rotation; Camera1 wrote 1, so the picture displayed sideways.",
+  "C13": "The camera orientation follows a turn of the display also when the preview rectangle keeps its dimensions (fixed-size wide or square rectangle).",
+  "S3": "Temporary: captureSample, getSupportedFlashModes, setFlashMode, setOpacity, startRecordVideo and stopRecordVideo reject with \"<method> is not available in this build (migration stage 2)\" while a camera is running. Stage 3 implements them."
+ },
+ "temporary": [
+  "S3",
+  "D11b-stage2"
+ ],
+ "rules": [
+  {
+   "id": "placeholder-message-captureSample",
+   "decision": "S3",
+   "path": "^[^.]+\\.captureSample(:[^.]+)?\\.error$",
+   "actual": {
+    "equals": "captureSample is not available in this build (migration stage 2)"
+   }
+  },
+  {
+   "id": "placeholder-message-getSupportedFlashModes",
+   "decision": "S3",
+   "path": "^[^.]+\\.getSupportedFlashModes(:[^.]+)?\\.error$",
+   "actual": {
+    "equals": "getSupportedFlashModes is not available in this build (migration stage 2)"
+   }
+  },
+  {
+   "id": "placeholder-message-setFlashMode",
+   "decision": "S3",
+   "path": "^[^.]+\\.setFlashMode(:[^.]+)?\\.error$",
+   "actual": {
+    "equals": "setFlashMode is not available in this build (migration stage 2)"
+   }
+  },
+  {
+   "id": "placeholder-message-setOpacity",
+   "decision": "S3",
+   "path": "^[^.]+\\.setOpacity(:[^.]+)?\\.error$",
+   "actual": {
+    "equals": "setOpacity is not available in this build (migration stage 2)"
+   }
+  },
+  {
+   "id": "placeholder-message-startRecordVideo",
+   "decision": "S3",
+   "path": "^[^.]+\\.startRecordVideo(:[^.]+)?\\.error$",
+   "actual": {
+    "equals": "startRecordVideo is not available in this build (migration stage 2)"
+   }
+  },
+  {
+   "id": "placeholder-message-stopRecordVideo",
+   "decision": "S3",
+   "path": "^[^.]+\\.stopRecordVideo(:[^.]+)?\\.error$",
+   "actual": {
+    "equals": "stopRecordVideo is not available in this build (migration stage 2)"
+   }
+  },
+  {
+   "id": "placeholder-message-lab-sample",
+   "decision": "S3",
+   "path": "^J\\.(overlapping-sample\\.groups\\.0\\.calls\\.[01]|capture-with-sample\\.groups\\.0\\.calls\\.1)\\.error$",
+   "actual": {
+    "equals": "captureSample is not available in this build (migration stage 2)"
+   }
+  },
+  {
+   "id": "placeholder-message-second-start",
+   "decision": "S3",
+   "path": "^R3\\.second-startRecordVideo\\.error$",
+   "actual": {
+    "equals": "startRecordVideo is not available in this build (migration stage 2)"
+   }
+  },
+  {
+   "id": "placeholder-outcome",
+   "decision": "S3",
+   "path": "^[^.]+\\.(captureSample|getSupportedFlashModes|setFlashMode|setOpacity|startRecordVideo|stopRecordVideo)(:[^.]+)?\\.outcome$",
+   "expected": {
+    "matches": "^(resolved|unsettled)$"
+   },
+   "actual": {
+    "equals": "rejected"
+   }
+  },
+  {
+   "id": "placeholder-no-result",
+   "decision": "S3",
+   "path": "^[^.]+\\.(captureSample|getSupportedFlashModes|setFlashMode|setOpacity|startRecordVideo|stopRecordVideo)(:[^.]+)?\\.(result|image)$",
+   "expected": {
+    "present": true
+   },
+   "actual": {
+    "absent": true
+   }
+  },
+  {
+   "id": "placeholder-lab-sample-outcome",
+   "decision": "S3",
+   "path": "^J\\.(overlapping-sample\\.groups\\.0\\.calls\\.0|capture-with-sample\\.groups\\.0\\.calls\\.1)\\.outcome$",
+   "expected": {
+    "equals": "resolved"
+   },
+   "actual": {
+    "equals": "rejected"
+   }
+  },
+  {
+   "id": "placeholder-no-flash-modes-to-set",
+   "decision": "S3",
+   "path": "^M\\.setFlashMode:(auto|on|torch|red-eye)$",
+   "expected": {
+    "equals": {
+     "outcome": "resolved"
+    }
+   },
+   "actual": {
+    "absent": true
+   }
+  },
+  {
+   "id": "placeholder-no-recording-file",
+   "decision": "S3",
+   "path": "^R2?\\.recording:container$",
+   "expected": {
+    "present": true
+   },
+   "actual": {
+    "absent": true
+   }
+  },
+  {
+   "id": "placeholder-stop-after-interruption",
+   "decision": "S3",
+   "path": "^R[34]\\.[^.]+\\.stopRecordVideoAfterwards$",
+   "actual": {
+    "equals": "rejected: stopRecordVideo is not available in this build (migration stage 2)"
+   }
+  },
+  {
+   "id": "placeholder-second-start-no-longer-ends-the-app",
+   "decision": "S3",
+   "path": "^R3\\.second-startRecordVideo\\.outcome$",
+   "expected": {
+    "equals": "app-terminated"
+   },
+   "actual": {
+    "equals": "rejected"
+   }
+  },
+  {
+   "id": "placeholder-app-survives",
+   "decision": "S3",
+   "path": "^(R3\\.second-startRecordVideo|U\\.startRecordVideo)\\.(appSurvived|appSurvivedStopRecordVideo)$",
+   "actual": {
+    "equals": true
+   }
+  },
+  {
+   "id": "placeholder-no-sample-to-measure",
+   "decision": "S3",
+   "path": "^F[12]\\.aspectDeltaPercent\\.sample$",
+   "expected": {
+    "present": true
+   },
+   "actual": {
+    "equals": null
+   }
+  },
+  {
+   "id": "quality-out-of-range",
+   "decision": "D17",
+   "path": "^H\\.capture:quality-(101|-1)\\.error$",
+   "expected": {
+    "present": true
+   },
+   "actual": {
+    "equals": "quality must be between 0 and 100"
+   }
+  }
+ ],
+ "devices": {
+  "api36-1280x2856-480dpi": {
+   "values": [
+    {
+     "decision": "D1",
+     "path": "A.capture.image.encoded",
+     "expected": "1024x768",
+     "actual": "1280x574"
+    },
+    {
+     "decision": "D1",
+     "path": "A.capture.image.displayed",
+     "expected": "768x1024",
+     "actual": "574x1280"
+    },
+    {
+     "decision": "D1",
+     "path": "B.capture.image.encoded",
+     "expected": "768x1024",
+     "actual": "574x1280"
+    },
+    {
+     "decision": "D1",
+     "path": "B.capture.image.displayed",
+     "expected": "768x1024",
+     "actual": "574x1280"
+    },
+    {
+     "decision": "D1",
+     "path": "C.capture.image.encoded",
+     "expected": "1600x1200",
+     "actual": "1920x860"
+    },
+    {
+     "decision": "C3",
+     "path": "C.capture.image.displayed",
+     "expected": "1600x1200",
+     "actual": "860x1920"
+    },
+    {
+     "decision": "C3",
+     "path": "C.capture.image.orientation",
+     "expected": 1,
+     "actual": 8
+    },
+    {
+     "decision": "D1",
+     "path": "D.capture.image.encoded",
+     "expected": "1200x1600",
+     "actual": "860x1920"
+    },
+    {
+     "decision": "D1",
+     "path": "D.capture.image.displayed",
+     "expected": "1200x1600",
+     "actual": "860x1920"
+    },
+    {
+     "decision": "C2",
+     "path": "E.capture.image.encoded",
+     "expected": "768x1024",
+     "actual": "610x1280"
+    },
+    {
+     "decision": "C2",
+     "path": "E.capture.image.displayed",
+     "expected": "768x1024",
+     "actual": "610x1280"
+    },
+    {
+     "decision": "D1",
+     "path": "F1.capture.image.encoded",
+     "expected": "768x1024",
+     "actual": "768x512"
+    },
+    {
+     "decision": "D1",
+     "path": "F1.capture.image.displayed",
+     "expected": "768x1024",
+     "actual": "768x512"
+    },
+    {
+     "decision": "D1",
+     "path": "F1.aspectDeltaPercent.capture",
+     "expected": -50,
+     "actual": 0
+    },
+    {
+     "decision": "D1",
+     "path": "F2.capture.image.encoded",
+     "expected": "720x1280",
+     "actual": "720x1260"
+    },
+    {
+     "decision": "D1",
+     "path": "F2.capture.image.displayed",
+     "expected": "720x1280",
+     "actual": "720x1260"
+    },
+    {
+     "decision": "D1",
+     "path": "F2.aspectDeltaPercent.capture",
+     "expected": -1.6,
+     "actual": 0
+    },
+    {
+     "decision": "D1",
+     "path": "G.capture.image.encoded",
+     "expected": "1024x768",
+     "actual": "1280x574"
+    },
+    {
+     "decision": "D1",
+     "path": "G.capture.image.displayed",
+     "expected": "768x1024",
+     "actual": "574x1280"
+    },
+    {
+     "decision": "D1",
+     "path": "H.capture:no-size.image.encoded",
+     "expected": "768x1024",
+     "actual": "574x1280"
+    },
+    {
+     "decision": "D1",
+     "path": "H.capture:no-size.image.displayed",
+     "expected": "768x1024",
+     "actual": "574x1280"
+    },
+    {
+     "decision": "D11a",
+     "path": "H.capture:640x480.image.encoded",
+     "expected": "480x640",
+     "actual": "287x640"
+    },
+    {
+     "decision": "D11a",
+     "path": "H.capture:640x480.image.displayed",
+     "expected": "480x640",
+     "actual": "287x640"
+    },
+    {
+     "decision": "D1",
+     "path": "H.capture:width-only.image.encoded",
+     "expected": "768x1024",
+     "actual": "574x1280"
+    },
+    {
+     "decision": "D1",
+     "path": "H.capture:width-only.image.displayed",
+     "expected": "768x1024",
+     "actual": "574x1280"
+    },
+    {
+     "decision": "D1",
+     "path": "H.capture:height-only.image.encoded",
+     "expected": "768x1024",
+     "actual": "574x1280"
+    },
+    {
+     "decision": "D1",
+     "path": "H.capture:height-only.image.displayed",
+     "expected": "768x1024",
+     "actual": "574x1280"
+    },
+    {
+     "decision": "D11a",
+     "path": "H.capture:480x640.image.encoded",
+     "expected": "480x640",
+     "actual": "287x640"
+    },
+    {
+     "decision": "D11a",
+     "path": "H.capture:480x640.image.displayed",
+     "expected": "480x640",
+     "actual": "287x640"
+    },
+    {
+     "decision": "D11b-stage2",
+     "path": "H.capture:4000x3000.image.encoded",
+     "expected": "1392x1856",
+     "actual": "574x1280"
+    },
+    {
+     "decision": "D11b-stage2",
+     "path": "H.capture:4000x3000.image.displayed",
+     "expected": "1392x1856",
+     "actual": "574x1280"
+    },
+    {
+     "decision": "D11a",
+     "path": "H.capture:negative-size.image.encoded",
+     "expected": "120x160",
+     "actual": "574x1280"
+    },
+    {
+     "decision": "D11a",
+     "path": "H.capture:negative-size.image.displayed",
+     "expected": "120x160",
+     "actual": "574x1280"
+    },
+    {
+     "decision": "D1",
+     "path": "H.capture:quality-20.image.encoded",
+     "expected": "768x1024",
+     "actual": "574x1280"
+    },
+    {
+     "decision": "D1",
+     "path": "H.capture:quality-20.image.displayed",
+     "expected": "768x1024",
+     "actual": "574x1280"
+    },
+    {
+     "decision": "D1",
+     "path": "H.capture:quality-100.image.encoded",
+     "expected": "768x1024",
+     "actual": "574x1280"
+    },
+    {
+     "decision": "D1",
+     "path": "H.capture:quality-100.image.displayed",
+     "expected": "768x1024",
+     "actual": "574x1280"
+    },
+    {
+     "decision": "D1",
+     "path": "H.capture:quality-0.image.encoded",
+     "expected": "768x1024",
+     "actual": "574x1280"
+    },
+    {
+     "decision": "D1",
+     "path": "H.capture:quality-0.image.displayed",
+     "expected": "768x1024",
+     "actual": "574x1280"
+    },
+    {
+     "decision": "D1",
+     "path": "H.capture:quality-omitted.image.encoded",
+     "expected": "768x1024",
+     "actual": "574x1280"
+    },
+    {
+     "decision": "D1",
+     "path": "H.capture:quality-omitted.image.displayed",
+     "expected": "768x1024",
+     "actual": "574x1280"
+    },
+    {
+     "decision": "D1",
+     "path": "I.capture.image.encoded",
+     "expected": "1024x768",
+     "actual": "1280x574"
+    },
+    {
+     "decision": "D1",
+     "path": "I.capture.image.displayed",
+     "expected": "768x1024",
+     "actual": "574x1280"
+    },
+    {
+     "decision": "D1",
+     "path": "L1.capture:after.image.encoded",
+     "expected": "1024x768",
+     "actual": "1280x574"
+    },
+    {
+     "decision": "D1",
+     "path": "L1.capture:after.image.displayed",
+     "expected": "768x1024",
+     "actual": "574x1280"
+    },
+    {
+     "decision": "D1",
+     "path": "L2.capture:after.image.encoded",
+     "expected": "1024x768",
+     "actual": "1280x574"
+    },
+    {
+     "decision": "D1",
+     "path": "L2.capture:after.image.displayed",
+     "expected": "768x1024",
+     "actual": "574x1280"
+    },
+    {
+     "decision": "D1",
+     "path": "N.capture.image.encoded",
+     "expected": "1024x768",
+     "actual": "1280x572"
+    },
+    {
+     "decision": "D1",
+     "path": "N.capture.image.displayed",
+     "expected": "768x1024",
+     "actual": "572x1280"
+    },
+    {
+     "decision": "D1",
+     "path": "K.capture:resumed.image.encoded",
+     "expected": "1024x768",
+     "actual": "1280x574"
+    },
+    {
+     "decision": "D1",
+     "path": "K.capture:resumed.image.displayed",
+     "expected": "768x1024",
+     "actual": "574x1280"
+    },
+    {
+     "decision": "D1",
+     "path": "S.capture:exif-kept.image.encoded",
+     "expected": "1024x768",
+     "actual": "1280x574"
+    },
+    {
+     "decision": "D1",
+     "path": "S.capture:exif-kept.image.displayed",
+     "expected": "1024x768",
+     "actual": "1280x574"
+    },
+    {
+     "decision": "D1",
+     "path": "S.capture:exif-stripped.image.encoded",
+     "expected": "1024x768",
+     "actual": "1280x574"
+    },
+    {
+     "decision": "D1",
+     "path": "S.capture:exif-stripped.image.displayed",
+     "expected": "1024x768",
+     "actual": "1280x574"
+    },
+    {
+     "decision": "D14",
+     "path": "S.capture:exif-stripped.image.hasExif",
+     "expected": true,
+     "actual": false
+    },
+    {
+     "decision": "D14",
+     "path": "S.capture:exif-stripped.image.orientation",
+     "expected": 1,
+     "actual": null
+    },
+    {
+     "decision": "D1",
+     "path": "R.capture:after-recording.image.encoded",
+     "expected": "1024x768",
+     "actual": "1280x574"
+    },
+    {
+     "decision": "D1",
+     "path": "R.capture:after-recording.image.displayed",
+     "expected": "768x1024",
+     "actual": "574x1280"
+    },
+    {
+     "decision": "D1",
+     "path": "V.full-screen:capture-landscape.image.encoded",
+     "expected": "1024x768",
+     "actual": "1280x574"
+    },
+    {
+     "decision": "D1",
+     "path": "V.full-screen:capture-landscape.image.displayed",
+     "expected": "1024x768",
+     "actual": "1280x574"
+    },
+    {
+     "decision": "D14",
+     "path": "V.full-screen:capture-landscape.image.hasExif",
+     "expected": true,
+     "actual": false
+    },
+    {
+     "decision": "D14",
+     "path": "V.full-screen:capture-landscape.image.orientation",
+     "expected": 1,
+     "actual": null
+    },
+    {
+     "decision": "D1",
+     "path": "V.tall:capture-landscape.image.encoded",
+     "expected": "1280x720",
+     "actual": "1260x720"
+    },
+    {
+     "decision": "D1",
+     "path": "V.tall:capture-landscape.image.displayed",
+     "expected": "1280x720",
+     "actual": "1260x720"
+    },
+    {
+     "decision": "D14",
+     "path": "V.tall:capture-landscape.image.hasExif",
+     "expected": true,
+     "actual": false
+    },
+    {
+     "decision": "D14",
+     "path": "V.tall:capture-landscape.image.orientation",
+     "expected": 1,
+     "actual": null
+    },
+    {
+     "decision": "C13",
+     "path": "V.wide:capture-landscape.image.encoded",
+     "expected": "768x1024",
+     "actual": "1024x682"
+    },
+    {
+     "decision": "C13",
+     "path": "V.wide:capture-landscape.image.displayed",
+     "expected": "768x1024",
+     "actual": "1024x682"
+    }
+   ]
+  },
+  "api32-1080x1920-440dpi": {
+   "values": [
+    {
+     "decision": "C3",
+     "path": "C.capture.image.displayed",
+     "expected": "1920x1080",
+     "actual": "1080x1920"
+    },
+    {
+     "decision": "C3",
+     "path": "C.capture.image.orientation",
+     "expected": 1,
+     "actual": 8
+    },
+    {
+     "decision": "C2",
+     "path": "E.capture.image.encoded",
+     "expected": "720x1280",
+     "actual": "626x1024"
+    },
+    {
+     "decision": "C2",
+     "path": "E.capture.image.displayed",
+     "expected": "720x1280",
+     "actual": "626x1024"
+    },
+    {
+     "decision": "D1",
+     "path": "F1.capture.image.encoded",
+     "expected": "768x1024",
+     "actual": "768x512"
+    },
+    {
+     "decision": "D1",
+     "path": "F1.capture.image.displayed",
+     "expected": "768x1024",
+     "actual": "768x512"
+    },
+    {
+     "decision": "D1",
+     "path": "F1.aspectDeltaPercent.capture",
+     "expected": -50,
+     "actual": 0
+    },
+    {
+     "decision": "D1",
+     "path": "F2.capture.image.encoded",
+     "expected": "720x1280",
+     "actual": "720x1260"
+    },
+    {
+     "decision": "D1",
+     "path": "F2.capture.image.displayed",
+     "expected": "720x1280",
+     "actual": "720x1260"
+    },
+    {
+     "decision": "D1",
+     "path": "F2.aspectDeltaPercent.capture",
+     "expected": -1.6,
+     "actual": 0
+    },
+    {
+     "decision": "D11a",
+     "path": "H.capture:640x480.image.encoded",
+     "expected": "480x640",
+     "actual": "360x640"
+    },
+    {
+     "decision": "D11a",
+     "path": "H.capture:640x480.image.displayed",
+     "expected": "480x640",
+     "actual": "360x640"
+    },
+    {
+     "decision": "D11a",
+     "path": "H.capture:480x640.image.encoded",
+     "expected": "480x640",
+     "actual": "360x640"
+    },
+    {
+     "decision": "D11a",
+     "path": "H.capture:480x640.image.displayed",
+     "expected": "480x640",
+     "actual": "360x640"
+    },
+    {
+     "decision": "D14",
+     "path": "S.capture:exif-stripped.image.hasExif",
+     "expected": true,
+     "actual": false
+    },
+    {
+     "decision": "D14",
+     "path": "S.capture:exif-stripped.image.orientation",
+     "expected": 1,
+     "actual": null
+    },
+    {
+     "decision": "D14",
+     "path": "V.full-screen:capture-landscape.image.hasExif",
+     "expected": true,
+     "actual": false
+    },
+    {
+     "decision": "D14",
+     "path": "V.full-screen:capture-landscape.image.orientation",
+     "expected": 1,
+     "actual": null
+    },
+    {
+     "decision": "D1",
+     "path": "V.tall:capture-landscape.image.encoded",
+     "expected": "1280x720",
+     "actual": "1260x720"
+    },
+    {
+     "decision": "D1",
+     "path": "V.tall:capture-landscape.image.displayed",
+     "expected": "1280x720",
+     "actual": "1260x720"
+    },
+    {
+     "decision": "D14",
+     "path": "V.tall:capture-landscape.image.hasExif",
+     "expected": true,
+     "actual": false
+    },
+    {
+     "decision": "D14",
+     "path": "V.tall:capture-landscape.image.orientation",
+     "expected": 1,
+     "actual": null
+    },
+    {
+     "decision": "C13",
+     "path": "V.wide:capture-landscape.image.encoded",
+     "expected": "768x1024",
+     "actual": "1024x682"
+    },
+    {
+     "decision": "C13",
+     "path": "V.wide:capture-landscape.image.displayed",
+     "expected": "768x1024",
+     "actual": "1024x682"
+    }
+   ]
+  }
+ },
+ "checks": [
+  {
+   "id": "A/flash-modes",
+   "decision": "S3",
+   "actual": {
+    "absent": true
+   }
+  },
+  {
+   "id": "A/sample-jpeg",
+   "decision": "S3",
+   "actual": {
+    "equals": "captureSample is not available in this build (migration stage 2)"
+   }
+  },
+  {
+   "id": "G/sample-stays-base64",
+   "decision": "S3",
+   "actual": {
+    "absent": true
+   }
+  },
+  {
+   "id": "F1/sample-aspect-differs",
+   "decision": "S3",
+   "actual": {
+    "matches": "\"sampleAspect\":null"
+   }
+  },
+  {
+   "id": "F2/sample-aspect-differs",
+   "decision": "S3",
+   "actual": {
+    "matches": "\"sampleAspect\":null"
+   }
+  },
+  {
+   "id": "L1/set-opacity-never-settles",
+   "decision": "S3",
+   "actual": {
+    "equals": {
+     "outcome": "rejected",
+     "error": "setOpacity is not available in this build (migration stage 2)"
+    }
+   }
+  },
+  {
+   "id": "L2/set-opacity-never-settles",
+   "decision": "S3",
+   "actual": {
+    "equals": {
+     "outcome": "rejected",
+     "error": "setOpacity is not available in this build (migration stage 2)"
+    }
+   }
+  },
+  {
+   "id": "M/reported-modes-accepted",
+   "decision": "S3",
+   "actual": {
+    "equals": []
+   }
+  },
+  {
+   "id": "M/unknown-mode-rejected",
+   "decision": "S3",
+   "actual": {
+    "equals": "setFlashMode is not available in this build (migration stage 2)"
+   }
+  },
+  {
+   "id": "R/start-resolves-immediately",
+   "decision": "S3",
+   "actual": {
+    "matches": "^\\{\"outcome\":\"rejected\",\"error\":\"startRecordVideo is not available in this build \\(migration stage 2\\)\",\"ms\":\\d+\\}$"
+   }
+  },
+  {
+   "id": "R/stop-returns-path",
+   "decision": "S3",
+   "actual": {
+    "equals": "stopRecordVideo is not available in this build (migration stage 2)"
+   }
+  },
+  {
+   "id": "R/file-is-playable-container",
+   "decision": "S3",
+   "actual": {
+    "equals": null
+   }
+  },
+  {
+   "id": "R2/start-resolves",
+   "decision": "S3",
+   "actual": {
+    "equals": {
+     "outcome": "rejected",
+     "error": "startRecordVideo is not available in this build (migration stage 2)"
+    }
+   }
+  },
+  {
+   "id": "R2/stop-returns-path",
+   "decision": "S3",
+   "actual": {
+    "equals": "stopRecordVideo is not available in this build (migration stage 2)"
+   }
+  },
+  {
+   "id": "R2/file-is-readable",
+   "decision": "S3",
+   "actual": {
+    "equals": "no file path in the result: \"stopRecordVideo is not available in this build (migration stage 2)\""
+   }
+  },
+  {
+   "id": "R2/max-duration-honoured",
+   "decision": "S3",
+   "actual": {
+    "equals": "no file path in the result: \"stopRecordVideo is not available in this build (migration stage 2)\""
+   }
+  },
+  {
+   "id": "U/crashes-without-microphone",
+   "decision": "S3",
+   "actual": {
+    "equals": {
+     "startRecordVideo": "rejected",
+     "appSurvived": true
+    }
+   }
+  },
+  {
+   "id": "C/front-exif-sideways",
+   "decision": "C3",
+   "actual": {
+    "matches": "\"orientation\":8"
+   }
+  },
+  {
+   "id": "E/padding-ignored-without-height",
+   "decision": "C2"
+  },
+  {
+   "id": "F1/capture-aspect-differs",
+   "decision": "D1",
+   "actual": {
+    "matches": "\"deltaPercent\":0[,}]"
+   }
+  },
+  {
+   "id": "F2/capture-aspect-differs",
+   "decision": "D1",
+   "actual": {
+    "matches": "\"deltaPercent\":0[,}]"
+   }
+  }
+ ]
+}
