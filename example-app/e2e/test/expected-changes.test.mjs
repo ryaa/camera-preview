@@ -266,15 +266,25 @@ describe('totals and report', () => {
   });
 });
 
-// The manifest that judges the CameraX backend at migration stage 2, as it is checked in. A rule in
+// The manifest that judges the CameraX backend at migration stage 3A, as it is checked in. A rule in
 // it must accept a placeholder rejection only where that method was called and only with that
-// method's own message.
-describe('the stage 2 manifest (e2e/expected-changes/android-camerax-stage2.json)', () => {
-  const STAGE2 = loadManifest(join(dirname(fileURLToPath(import.meta.url)), '..', 'expected-changes', 'android-camerax-stage2.json'));
-  const METHODS = ['captureSample', 'getSupportedFlashModes', 'setFlashMode', 'setOpacity', 'startRecordVideo', 'stopRecordVideo'];
-  const placeholder = (method) => `${method} is not available in this build (migration stage 2)`;
+// method's own message - and nothing in it may accept a rejection of captureSample, which this
+// stage implements.
+describe('the stage 3A manifest (e2e/expected-changes/android-camerax-stage3a.json)', () => {
+  const STAGE3A = loadManifest(join(dirname(fileURLToPath(import.meta.url)), '..', 'expected-changes', 'android-camerax-stage3a.json'));
+  const METHODS = ['getSupportedFlashModes', 'setFlashMode', 'setOpacity', 'startRecordVideo', 'stopRecordVideo'];
+  const placeholder = (method) => `${method} is not available in this build (migration stage 3a)`;
   const NO_DEVICE = 'api00-1x1-1dpi';
-  const sort = (differences) => classifyDifferences(differences, STAGE2, NO_DEVICE);
+  const sort = (differences) => classifyDifferences(differences, STAGE3A, NO_DEVICE);
+
+  it('names the backend build it judges and keeps only the deferred methods as temporary', () => {
+    assert.equal(STAGE3A.backendMarker, 'backend=camerax stage=3a');
+    assert.deepEqual(STAGE3A.temporary, ['S3']);
+    assert.equal('D11b-stage2' in STAGE3A.decisions, false);
+    assert.ok(STAGE3A.decisions.D11b);
+    assert.ok(STAGE3A.decisions.D1s);
+    assert.doesNotMatch(JSON.stringify(STAGE3A), /migration stage 2/);
+  });
 
   it('accepts each deferred method’s own message on that method’s own path', () => {
     const differences = METHODS.flatMap((method) => [
@@ -285,7 +295,7 @@ describe('the stage 2 manifest (e2e/expected-changes/android-camerax-stage2.json
     const { matched, unmatched } = sort(differences);
 
     assert.deepEqual(unmatched, []);
-    assert.equal(matched.length, 12);
+    assert.equal(matched.length, 10);
     assert.deepEqual([...new Set(matched.map((entry) => entry.decision))], ['S3']);
     assert.deepEqual(
       [...new Set(matched.map((entry) => entry.by))].sort(),
@@ -293,10 +303,10 @@ describe('the stage 2 manifest (e2e/expected-changes/android-camerax-stage2.json
     );
   });
 
-  it('does not accept another deferred method’s message on a placeholder path (B.captureSample.error naming setFlashMode)', () => {
-    const reviewed = sort([{ path: 'B.captureSample.error', actual: placeholder('setFlashMode') }]);
+  it('does not accept another deferred method’s message on a placeholder path (B.setOpacity.error naming setFlashMode)', () => {
+    const reviewed = sort([{ path: 'B.setOpacity.error', actual: placeholder('setFlashMode') }]);
     assert.equal(reviewed.matched.length, 0);
-    assert.deepEqual(reviewed.unmatched, [{ path: 'B.captureSample.error', actual: placeholder('setFlashMode') }]);
+    assert.deepEqual(reviewed.unmatched, [{ path: 'B.setOpacity.error', actual: placeholder('setFlashMode') }]);
 
     // The same for every pair of methods.
     for (const called of METHODS) {
@@ -313,7 +323,7 @@ describe('the stage 2 manifest (e2e/expected-changes/android-camerax-stage2.json
     assert.equal(reviewed.matched.length, 0);
     assert.equal(reviewed.unmatched.length, 1);
 
-    for (const call of ['start', 'stop', 'flip', 'capture', 'capture:resumed', 'isCameraStarted', 'start:second']) {
+    for (const call of ['start', 'stop', 'flip', 'capture', 'capture:resumed', 'captureSample', 'captureSample:again', 'isCameraStarted', 'start:second']) {
       for (const method of METHODS) {
         const { matched, unmatched } = sort([{ path: `K.${call}.error`, actual: placeholder(method) }]);
         assert.equal(matched.length, 0, `${call} rejecting with the placeholder of ${method}`);
@@ -322,41 +332,60 @@ describe('the stage 2 manifest (e2e/expected-changes/android-camerax-stage2.json
     }
   });
 
+  it('accepts no rejection of captureSample: this stage implements it', () => {
+    const rejections = [
+      { path: 'A.captureSample.error', actual: 'captureSample is not available in this build (migration stage 3a)' },
+      { path: 'A.captureSample.error', actual: 'captureSample is not available in this build (migration stage 2)' },
+      { path: 'A.captureSample.outcome', expected: 'resolved', actual: 'rejected' },
+      { path: 'G.captureSample.image', expected: { kind: 'base64' } },
+      { path: 'J.overlapping-sample.groups.0.calls.0.outcome', expected: 'resolved', actual: 'rejected' },
+      { path: 'J.capture-with-sample.groups.0.calls.1.outcome', expected: 'resolved', actual: 'rejected' },
+      { path: 'J.capture-with-sample.groups.0.calls.1.error', actual: 'captureSample is not available in this build (migration stage 3a)' },
+      { path: 'F1.aspectDeltaPercent.sample', expected: 33.3, actual: null },
+    ];
+    for (const difference of rejections) {
+      const { matched, unmatched } = sort([difference]);
+      assert.equal(matched.length, 0, difference.path);
+      assert.equal(unmatched.length, 1, difference.path);
+    }
+    const failed = (id, actual) => classifyChecks([{ id, status: 'failed', actual }], STAGE3A).changed.length;
+    assert.equal(failed('A/sample-jpeg', 'captureSample is not available in this build (migration stage 3a)'), 0);
+    assert.equal(failed('G/sample-stays-base64', undefined), 0);
+  });
+
   it('does not accept a message that only resembles the placeholder', () => {
     for (const actual of [
-      'captureSample is not available in this build (migration stage 3)',
-      'captureSample is not available in this build (migration stage 2) ',
-      'failed: captureSample is not available in this build (migration stage 2)',
-      'captureSample is not available',
+      'setOpacity is not available in this build (migration stage 2)',
+      'setOpacity is not available in this build (migration stage 3)',
+      'setOpacity is not available in this build (migration stage 3a) ',
+      'failed: setOpacity is not available in this build (migration stage 3a)',
+      'setOpacity is not available',
       null,
     ]) {
-      const { matched } = sort([{ path: 'A.captureSample.error', actual }]);
+      const { matched } = sort([{ path: 'A.setOpacity.error', actual }]);
       assert.equal(matched.length, 0, JSON.stringify(actual));
     }
   });
 
-  it('accepts the named nested cases only with the message of the method that was called there', () => {
-    const lab = [
-      'J.overlapping-sample.groups.0.calls.0.error',
-      'J.overlapping-sample.groups.0.calls.1.error',
-      'J.capture-with-sample.groups.0.calls.1.error',
-    ];
-    assert.equal(sort(lab.map((path) => ({ path, actual: placeholder('captureSample') }))).matched.length, 3);
+  it('accepts the named nested case only with the message of the method that was called there', () => {
     assert.equal(sort([{ path: 'R3.second-startRecordVideo.error', actual: placeholder('startRecordVideo') }]).matched.length, 1);
-
-    for (const path of lab) {
-      assert.equal(sort([{ path, actual: placeholder('setOpacity') }]).matched.length, 0, path);
-    }
     assert.equal(sort([{ path: 'R3.second-startRecordVideo.error', actual: placeholder('stopRecordVideo') }]).matched.length, 0);
-    // The capture of "capture with sample" is an implemented call: its error is never expected.
-    assert.equal(sort([{ path: 'J.capture-with-sample.groups.0.calls.0.error', actual: placeholder('captureSample') }]).matched.length, 0);
-    // Nor is any other position in the lab.
-    assert.equal(sort([{ path: 'J.overlapping-capture.groups.0.calls.1.error', actual: placeholder('captureSample') }]).matched.length, 0);
-    assert.equal(sort([{ path: 'J.overlapping-sample.groups.1.calls.0.error', actual: placeholder('captureSample') }]).matched.length, 0);
+    // The calls of the concurrency lab are all implemented now: an error there is never expected.
+    for (const path of [
+      'J.overlapping-sample.groups.0.calls.0.error',
+      'J.overlapping-sample.groups.1.calls.0.error',
+      'J.capture-with-sample.groups.0.calls.0.error',
+      'J.capture-with-sample.groups.0.calls.1.error',
+      'J.overlapping-capture.groups.0.calls.1.error',
+    ]) {
+      for (const method of METHODS) {
+        assert.equal(sort([{ path, actual: placeholder(method) }]).matched.length, 0, `${path} with the placeholder of ${method}`);
+      }
+    }
   });
 
   it('has no rule that accepts an error on a path it does not name', () => {
-    for (const rule of STAGE2.rules) {
+    for (const rule of STAGE3A.rules) {
       assert.doesNotMatch(rule.path, /^\^\(?\.[+*]/, rule.id);
       if (/error\$$/.test(rule.path)) {
         assert.ok(rule.actual && 'equals' in rule.actual, `${rule.id}: an error is accepted only with its exact text`);
@@ -365,10 +394,8 @@ describe('the stage 2 manifest (e2e/expected-changes/android-camerax-stage2.json
   });
 
   it('accepts a listed check only with that check’s own observation', () => {
-    const failed = (id, actual) => classifyChecks([{ id, status: 'failed', actual }], STAGE2).changed.length;
+    const failed = (id, actual) => classifyChecks([{ id, status: 'failed', actual }], STAGE3A).changed.length;
 
-    assert.equal(failed('A/sample-jpeg', placeholder('captureSample')), 1);
-    assert.equal(failed('A/sample-jpeg', placeholder('setFlashMode')), 0);
     assert.equal(failed('M/unknown-mode-rejected', placeholder('setFlashMode')), 1);
     assert.equal(failed('M/unknown-mode-rejected', placeholder('setOpacity')), 0);
     assert.equal(failed('R/stop-returns-path', placeholder('stopRecordVideo')), 1);

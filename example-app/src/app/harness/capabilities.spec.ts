@@ -1,5 +1,5 @@
 import {
-  ANDROID_STAGE_2,
+  ANDROID_NEXT_STAGE,
   COVERAGE_ITEMS,
   METHOD_NAMES,
   type MethodName,
@@ -88,16 +88,9 @@ describe('capabilities', () => {
     expect(isExpectedUnsupported('stopRecordVideo', 'ios')).toBeFalse();
   });
 
-  it('describes Android at migration stage 2: five methods work, six reject by design', () => {
-    const working: MethodName[] = ['start', 'stop', 'isCameraStarted', 'flip', 'capture'];
-    const rejecting: MethodName[] = [
-      'captureSample',
-      'getSupportedFlashModes',
-      'setFlashMode',
-      'setOpacity',
-      'startRecordVideo',
-      'stopRecordVideo',
-    ];
+  it('describes Android at migration stage 3A: six methods work, five reject by design', () => {
+    const working: MethodName[] = ['start', 'stop', 'isCameraStarted', 'flip', 'capture', 'captureSample'];
+    const rejecting: MethodName[] = ['getSupportedFlashModes', 'setFlashMode', 'setOpacity', 'startRecordVideo', 'stopRecordVideo'];
     expect([...working, ...rejecting].sort()).toEqual([...METHOD_NAMES].sort());
 
     for (const method of working) {
@@ -107,8 +100,12 @@ describe('capabilities', () => {
     for (const method of rejecting) {
       // A rejection of these is the build's stated limitation, not a failure of the run.
       expect(isExpectedUnsupported(method, 'android')).withContext(method).toBeTrue();
-      expect(supportFor(method, 'android').note).withContext(method).toContain(ANDROID_STAGE_2);
+      expect(supportFor(method, 'android').note).withContext(method).toContain(ANDROID_NEXT_STAGE);
     }
+    // A sample is base64 whatever storeToFile says, and its quality is checked like a capture's.
+    expect(supportFor('captureSample', 'android').note).toContain('always base64');
+    expect(supportFor('captureSample.quality', 'android').level).toBe('supported');
+    expect(supportFor('start.storeToFile', 'android').note).toContain('capture() only');
     // Their options are marked with the method; the options of the working methods are not.
     for (const item of COVERAGE_ITEMS.filter((entry) => entry.kind === 'call-option')) {
       const ownMethod = item.id.split('.')[0] as MethodName;

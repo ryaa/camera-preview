@@ -69,6 +69,38 @@ public class BindLadderTest {
         assertEquals("exactly two attempts", 3, events.size());
     }
 
+    /** BND-U03, the binding side: a generation that replaces one with a dead analysis stream. */
+    @Test
+    public void aLadderStartedAtTheReducedSetBindsOnlyThatAndAnnouncesNoFallback() {
+        BindLadder.Result result = BindLadder.bind(Configuration.I1, failing(), listener);
+
+        assertEquals(Configuration.I1, result.bound);
+        assertFalse("nothing was given up in this bind", result.usedFallback());
+        assertNull(result.fallbackReason);
+        assertNull(result.failure);
+        assertEquals("the preferred set is not tried again", 1, events.size());
+        assertEquals("bind I1", events.get(0));
+    }
+
+    @Test
+    public void aLadderStartedAtTheReducedSetFailsWithItsReasonWhenThatSetThrows() {
+        BindLadder.Result result = BindLadder.bind(Configuration.I1, failing(Configuration.I1), listener);
+
+        assertFalse(result.isBound());
+        assertEquals("IllegalArgumentException: No supported surface combination is found (I1)", result.failure);
+        assertNull(result.fallbackReason);
+        assertEquals("one attempt, no retry with the set that has a dead stream", 1, events.size());
+    }
+
+    @Test
+    public void aLadderStartedAtThePreferredSetIsTheLadderAsBefore() {
+        BindLadder.Result result = BindLadder.bind(Configuration.I0, failing(Configuration.I0), listener);
+
+        assertEquals(Configuration.I1, result.bound);
+        assertTrue(result.usedFallback());
+        assertEquals(3, events.size());
+    }
+
     @Test
     public void aCheckedOrAnUncheckedExceptionOfTheBinderIsTreatedTheSame() {
         BindLadder.Result result = BindLadder.bind(

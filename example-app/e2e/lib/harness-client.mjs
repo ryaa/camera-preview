@@ -62,6 +62,30 @@ export async function attachHarness(page, { timeoutMs = 30_000 } = {}) {
         return { start: await start, pendingSamples };
       })()`),
 
+    /**
+     * Issues one call and, while it is pending, samples isCameraStarted() every 50 ms. The samples
+     * are diagnostics: they show whether readiness was withdrawn while the call was pending.
+     * @returns {{ record: object, pendingSamples: Array<boolean|string> }}
+     */
+    callWithReadinessProbe: (method, args) =>
+      page.evaluate(
+        `(async () => {
+        const harness = window.__cameraPreviewHarness;
+        const pendingSamples = [];
+        let settled = false;
+        const call = harness.call(${literal(method)}, ${literal(args)}).then((record) => { settled = true; return record; });
+        while (!settled) {
+          const probe = await harness.call('isCameraStarted');
+          if (!settled) {
+            pendingSamples.push(probe.outcome === 'resolved' ? probe.result.value : probe.outcome);
+          }
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        return { record: await call, pendingSamples };
+      })()`,
+        { timeoutMs: 60_000 },
+      ),
+
     /** Samples isCameraStarted() `count` times, `intervalMs` apart; used around host-driven lifecycle changes. */
     sampleReadiness: (count, intervalMs) =>
       page.evaluate(`(async () => {

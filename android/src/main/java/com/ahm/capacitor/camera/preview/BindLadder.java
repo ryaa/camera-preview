@@ -9,6 +9,10 @@ package com.ahm.capacitor.camera.preview;
  * use-case instances and the same view port. If that throws too, the start fails with its reason.
  * The view port is never dropped to make a bind succeed, and nothing is retried beyond these two
  * steps, so a failing device cannot make the plugin spin.
+ *
+ * <p>The reduced set is also what a session moves to when the preferred set was bound but its
+ * analysis stream never delivered a frame to a sample that waited for one. That generation starts
+ * the ladder at its second step.
  */
 final class BindLadder {
 
@@ -53,8 +57,9 @@ final class BindLadder {
             return bound != null;
         }
 
+        /** @return true when the reduced set is bound because the preferred one could not be */
         boolean usedFallback() {
-            return bound == Configuration.I1;
+            return bound == Configuration.I1 && fallbackReason != null;
         }
 
         @Override
@@ -66,6 +71,24 @@ final class BindLadder {
     private BindLadder() {}
 
     static Result bind(Binder binder, FallbackListener listener) {
+        return bind(Configuration.I0, binder, listener);
+    }
+
+    /**
+     * @param first the step the ladder starts at. A generation that replaces one whose analysis
+     *        stream never delivered a frame starts at the reduced set: the preferred set is not
+     *        tried again for it, and when the reduced set cannot be bound the start fails
+     */
+    static Result bind(Configuration first, Binder binder, FallbackListener listener) {
+        if (first == Configuration.I1) {
+            try {
+                binder.bind(Configuration.I1);
+                return new Result(Configuration.I1, null, null);
+            } catch (Exception exception) {
+                return new Result(null, null, CaptureCoordinator.describe(exception));
+            }
+        }
+
         String preferredFailure;
         try {
             binder.bind(Configuration.I0);

@@ -154,7 +154,7 @@ public class StillSizePolicyTest {
 
         assertEquals(Path.REQUEST, result.path);
         assertSize(1010, 1920, result);
-        assertTrue("this is the case stage 2 logs as capped", result.limitedByCrop);
+        assertTrue("the case a session answers by binding a larger still stream, when the camera has one", result.limitedByCrop);
         assertFalse(StillSizePolicy.compute(1010, 1920, 1920, 1010).limitedByCrop);
         assertTrue("no pixel budget applies to an explicit request", StillSizePolicy.compute(3000, 4000, 4000, 3000).pixels() > CEILING);
     }
@@ -181,15 +181,136 @@ public class StillSizePolicyTest {
     public void theRequirementIsStickyAndOnlyGrows() {
         StillSizePolicy.StickyRequirement requirement = new StillSizePolicy.StickyRequirement();
         assertTrue(requirement.isEmpty());
+        assertEquals("0x0", StillSizePolicy.StickyRequirement.describe(requirement.boxes()));
 
         assertTrue(requirement.raise(new int[] { 2000, 1052 }));
         assertFalse("a smaller request does not lower it", requirement.raise(new int[] { 640, 360 }));
         assertFalse("nor does the same one raise it", requirement.raise(new int[] { 2000, 1052 }));
-        assertTrue(requirement.raise(new int[] { 4000, 1000 }));
+        assertFalse("nor the same one the other way round", requirement.raise(new int[] { 1052, 2000 }));
+        assertTrue(
+            "a request of another shape that lies inside no kept one is kept next to it",
+            requirement.raise(new int[] { 4000, 1000 })
+        );
         assertFalse(requirement.raise(null));
+        assertFalse(requirement.raise(new int[] { 0, 0 }));
 
+        assertEquals(
+            "the requests as they were made",
+            "4000x1000+2000x1052",
+            StillSizePolicy.StickyRequirement.describe(requirement.boxes())
+        );
+        assertFalse(requirement.isEmpty());
+        // For display only: the longest of each edge.
         assertEquals(4000, requirement.getLongEdge());
-        assertEquals("each edge keeps its own maximum", 1052, requirement.getShortEdge());
+        assertEquals(1052, requirement.getShortEdge());
+    }
+
+    @Test
+    public void theRequestBoxDoesNotCareWhichWayRoundTheRequestWasGiven() {
+        assertArrayEquals(new int[] { 4000, 3000 }, StillSizePolicy.requestBox(4000, 3000));
+        assertArrayEquals(new int[] { 4000, 3000 }, StillSizePolicy.requestBox(3000, 4000));
+        assertNull("one dimension alone is no request", StillSizePolicy.requestBox(4000, 0));
+        assertNull(StillSizePolicy.requestBox(-1, 3000));
+    }
+
+    /**
+     * The first version kept one box: the longest long edge and the longest short edge seen. Two
+     * requests of different shapes then stood for a third that nobody had made - here 4000x2500,
+     * which can use 3333x2500 of a 4:3 picture where the requests that were made use 2667x2000 at most.
+     */
+    @Test
+    public void requestsOfDifferentShapesAreKeptAsTheyWereMadeNotAsOneBoxAroundThem() {
+        StillSizePolicy.StickyRequirement requirement = new StillSizePolicy.StickyRequirement();
+        assertTrue(requirement.raise(StillSizePolicy.requestBox(4000, 1000)));
+        assertTrue(requirement.raise(StillSizePolicy.requestBox(2500, 2500)));
+        assertEquals("4000x1000+2500x2500", StillSizePolicy.StickyRequirement.describe(requirement.boxes()));
+
+        assertTrue(
+            "3000x2000 lies inside neither request, only inside the box around them: it is a new request",
+            requirement.raise(StillSizePolicy.requestBox(3000, 2000))
+        );
+        assertFalse("given the other way round it is the same request", requirement.raise(StillSizePolicy.requestBox(2000, 3000)));
+        assertFalse("no request at all changes nothing", requirement.raise(StillSizePolicy.requestBox(0, 0)));
+        assertEquals("4000x1000+3000x2000+2500x2500", StillSizePolicy.StickyRequirement.describe(requirement.boxes()));
+
+        // A 4:3 crop of 2668x2001 serves each of the three in full; the box around them would not be served by it.
+        for (int[] box : requirement.boxes()) {
+            assertTrue(box[0] + "x" + box[1], StillSizePolicy.isCovered(2668, 2001, box[0], box[1]));
+        }
+        assertFalse(StillSizePolicy.isCovered(2668, 2001, requirement.getLongEdge(), requirement.getShortEdge()));
+        assertArrayEquals(new int[] { 3333, 2500 }, StillSizePolicy.requiredCrop(2668, 2001, 4000, 2500));
+    }
+
+    @Test
+    public void aBoxInsideAnotherIsNotKeptAndABoxAroundOthersReplacesThem() {
+        StillSizePolicy.StickyRequirement requirement = new StillSizePolicy.StickyRequirement();
+        assertTrue(requirement.raise(new int[] { 3000, 1350 }));
+        assertTrue(requirement.raise(new int[] { 2100, 2100 }));
+        assertFalse("inside 3000x1350", requirement.raise(new int[] { 2000, 1350 }));
+        assertFalse("inside 2100x2100", requirement.raise(new int[] { 2100, 1400 }));
+        assertTrue(StillSizePolicy.StickyRequirement.contains(requirement.boxes(), new int[] { 1350, 3000 }));
+        assertFalse(StillSizePolicy.StickyRequirement.contains(requirement.boxes(), new int[] { 3000, 2100 }));
+        assertFalse(StillSizePolicy.StickyRequirement.contains(new int[0][], new int[] { 1, 1 }));
+
+        assertTrue("a request that holds both replaces both", requirement.raise(new int[] { 4000, 3000 }));
+        assertEquals("4000x3000", StillSizePolicy.StickyRequirement.describe(requirement.boxes()));
+        assertFalse(requirement.raise(new int[] { 3000, 1350 }));
+        assertFalse(requirement.raise(new int[] { 2100, 2100 }));
+    }
+
+    @Test
+    public void theSetOfRequestsIsBoundedAndWhatReplacesTwoOfThemHoldsBoth() {
+        StillSizePolicy.StickyRequirement requirement = new StillSizePolicy.StickyRequirement();
+        int[][] made = { { 8000, 500 }, { 6000, 1000 }, { 4000, 2000 }, { 3000, 2500 }, { 2900, 2600 }, { 2800, 2800 }, { 7000, 600 } };
+        for (int[] box : made) {
+            requirement.raise(box);
+            assertTrue(
+                "never more than " + StillSizePolicy.StickyRequirement.MAX_BOXES + " after " + box[0] + "x" + box[1],
+                requirement.boxes().length <= StillSizePolicy.StickyRequirement.MAX_BOXES
+            );
+        }
+        int[][] kept = requirement.boxes();
+        for (int[] box : made) {
+            assertTrue(box[0] + "x" + box[1] + " is still held by what is kept", StillSizePolicy.StickyRequirement.contains(kept, box));
+        }
+        for (int index = 0; index + 1 < kept.length; index++) {
+            assertTrue("longest long edge first", kept[index][0] > kept[index + 1][0]);
+            assertTrue("and no box inside another", kept[index][1] < kept[index + 1][1]);
+        }
+        // Each time a fifth box came, the two neighbours with the smallest common box were replaced
+        // by it: 3000x2500 and 2900x2600 by 3000x2600, then 8000x500 and 6000x1000 by 8000x1000.
+        assertEquals("8000x1000+4000x2000+3000x2600+2800x2800", StillSizePolicy.StickyRequirement.describe(kept));
+        // Repeats change nothing, whatever was merged.
+        for (int[] box : made) {
+            assertFalse(requirement.raise(box));
+        }
+        // What is handed out is a copy.
+        kept[0][0] = 1;
+        assertEquals(8000, requirement.getLongEdge());
+    }
+
+    @Test
+    public void afterAnUpgradeTheDefaultPathStillStaysUnderTheCeilingAndTheRequestPathUsesTheLargerCrop() {
+        // The visible part of a 4032x3024 stream for a tall rectangle, upright: 2121 x 4032.
+        StillSizePolicy.Result byDefault = StillSizePolicy.compute(2121, 4032, 0, 0);
+        assertEquals(StillSizePolicy.Path.DEFAULT, byDefault.path);
+        assertTrue("strictly below 2 097 152 pixels: " + byDefault, byDefault.pixels() < StillSizePolicy.DEFAULT_PIXEL_BUDGET);
+        assertEquals("the shape of the crop is kept to a pixel", 2121.0 / 4032.0, (double) byDefault.width / byDefault.height, 0.001);
+        assertEquals(
+            "one dimension alone is still no request",
+            byDefault.toString(),
+            StillSizePolicy.compute(2121, 4032, 4000, 0).toString()
+        );
+
+        StillSizePolicy.Result requested = StillSizePolicy.compute(2121, 4032, 4000, 3000);
+        assertEquals(StillSizePolicy.Path.REQUEST, requested.path);
+        assertSize(2104, 4000, requested);
+        assertFalse("the larger stream serves the request in full", requested.limitedByCrop);
+        assertTrue("and no ceiling applies to an explicit request", requested.pixels() > StillSizePolicy.DEFAULT_PIXEL_BUDGET);
+
+        StillSizePolicy.Result beyondTheCamera = StillSizePolicy.compute(2121, 4032, 8000, 6000);
+        assertSize(2121, 4032, beyondTheCamera);
+        assertTrue("what the camera cannot supply is reported, never invented", beyondTheCamera.limitedByCrop);
     }
 
     // ------------------------------------------------------------------ SIZE-U05: the ceiling boundary

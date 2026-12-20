@@ -8,8 +8,9 @@ import java.util.ArrayDeque;
  * first frame settle?".
  *
  * <p>Terms. A <em>binding generation</em> is one bind initiated by the plugin - for {@code start()},
- * {@code flip()}, a resume, a change of the preview rectangle or of the display rotation, or the
- * fallback to the reduced use-case set - together with the use-case instances created for it. A
+ * {@code flip()}, a resume, a change of the preview rectangle or of the display rotation, the
+ * fallback to the reduced use-case set, a larger still stream, or another source for samples -
+ * together with the use-case instances created for it. A
  * <em>surface slot</em> is one surface request of a generation and the one view created to serve
  * it. Every slot has its own preview-session id in the {@link PreviewSessionCoordinator}, so an
  * event of an earlier slot can be told apart from an event of the current one.
@@ -57,11 +58,21 @@ class GenerationEvidence {
         /** The preview rectangle or the display rotation changed. */
         VIEWPORT,
         /** The preferred use-case set could not be bound; the reduced set is bound instead. */
-        FALLBACK;
+        FALLBACK,
+        /**
+         * A capture asked for more pixels than the bound still stream can give; a larger still
+         * stream is bound and the capture waits for it.
+         */
+        STILL_STREAM,
+        /**
+         * The analysis stream never delivered a frame to a sample that waited for one; the reduced
+         * set is bound, and samples are taken from the preview view.
+         */
+        SAMPLE_SOURCE;
 
         /** @return true when the plugin replaces a session for a reason the caller did not cause */
         boolean isInternalReplacement() {
-            return this == VIEWPORT || this == FALLBACK;
+            return this == VIEWPORT || this == FALLBACK || this == STILL_STREAM || this == SAMPLE_SOURCE;
         }
     }
 

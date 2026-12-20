@@ -239,9 +239,15 @@ public class CameraXStillCaptureTest {
             wanted * 0.02
         );
 
-        // Larger than the stream's visible part: capped there in this stage, never upscaled.
+        // Larger than anything this camera has: never upscaled, never beyond the box, the framing
+        // of the rectangle - and no smaller than the picture the session gave before. Whether a
+        // larger still stream is bound for it, and what follows from that, is the subject of
+        // CameraXStillStreamUpgradeTest.
         Picture oversize = SessionRig.read(picture(StillCaptureOptions.of(null, 8000, 6000)), false);
-        assertEquals(none.encodedWidth + "x" + none.encodedHeight, oversize.encodedWidth + "x" + oversize.encodedHeight);
+        assertTrue("never beyond the box: " + oversize, Math.max(oversize.encodedWidth, oversize.encodedHeight) <= 8000);
+        assertTrue("never beyond the box: " + oversize, Math.min(oversize.encodedWidth, oversize.encodedHeight) <= 6000);
+        assertTrue("no smaller than before: " + oversize + " after " + none, oversize.pixels() >= none.pixels());
+        assertEquals("the framing is the rectangle's", wanted, (double) oversize.encodedWidth / oversize.encodedHeight, wanted * 0.02);
     }
 
     @Test

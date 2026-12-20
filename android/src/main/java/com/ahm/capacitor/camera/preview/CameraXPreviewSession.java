@@ -3,6 +3,7 @@ package com.ahm.capacitor.camera.preview;
 import android.app.Activity;
 import android.content.Context;
 import android.content.res.Configuration;
+import android.graphics.Bitmap;
 import android.graphics.ImageFormat;
 import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
@@ -47,6 +48,9 @@ import java.util.List;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 /**
  * One camera preview, from {@code start()} to {@code stop()}, on CameraX.
@@ -80,19 +84,42 @@ import java.util.concurrent.Executors;
  * <h3>Threads</h3>
  *
  * <p>Everything here runs on the main thread, except the processing of a captured picture, which
- * runs on one dedicated thread and reports back to the main thread.
+ * runs on one dedicated thread, and the analysis of frames and the encoding of samples, which run
+ * on a thread each generation creates for itself with its first sample. Both report back to the
+ * main thread.
  *
- * <p><b>Migration stage 2.</b> This class provides the preview, its lifecycle, readiness, geometry
- * and still capture. Sampling, flash, opacity, gestures, recording and larger still streams on
- * demand are not built yet; an {@code ImageAnalysis} use case is already bound, with no analyzer, so
- * that the stream combination is the final one.
+ * <h3>Samples</h3>
+ *
+ * <p>{@code captureSample()} returns one frame of the analysis stream, cut to the part the preview
+ * rectangle shows and turned upright. Every generation that binds an analysis stream has its own
+ * analyzer ({@link FrameTap}) and its own {@link SampleRequestTracker}; the analyzer is installed
+ * when the first sample is asked for and released when the stream has been idle for
+ * {@link SampleRequestTracker#IDLE_RELEASE_MS}, so a session that never samples never runs that
+ * stream. One call is in flight at most ({@link SampleCallGate}), bounded by one deadline of
+ * {@link SampleRequestTracker#DEADLINE_MS} from its admission to its result. In the reduced
+ * use-case set, which has no analysis stream, a sample is what the preview view shows, at the
+ * view's resolution. A session moves to that set by itself when a sample's deadline passes on an
+ * analysis stream that has never delivered a frame, while the preview was streaming and no capture
+ * was in flight. Samples have no part in preview readiness.
+ *
+ * <h3>Larger still streams on demand</h3>
+ *
+ * <p>The still stream is chosen under the default ceiling when a generation is bound. A capture that
+ * asks for both dimensions and needs more pixels than the bound stream's visible part holds raises
+ * the session's requirement, begins a generation with the smallest still stream that serves it, and
+ * waits - parked, with no capture token yet, for at most the time a start may take - until that
+ * generation is ready. The requirement stays
+ * for the session: later generations bind for it, a repeat of the request finds it served, and a
+ * capture without both dimensions stays under the ceiling by scaling ({@link StillSizePolicy}).
+ *
+ * <p><b>Migration stage 3A.</b> Flash, opacity, gestures and recording are not built yet.
  */
 final class CameraXPreviewSession {
 
     static final String TAG = "CameraXPreviewSession";
 
     /** Appears once per session in the log, so a run can show which backend was in use. */
-    static final String BACKEND_MARKER = "backend=camerax stage=2";
+    static final String BACKEND_MARKER = "backend=camerax stage=3a";
 
     /**
      * Quality of the JPEG the camera produces, a constant of every still use case. The caller's
@@ -113,6 +140,17 @@ final class CameraXPreviewSession {
     static final String ERROR_FAILED_BEFORE_CAPTURE = "camera preview failed before the capture completed";
     static final String ERROR_CAMERA_CRITICAL = "the camera reported a critical error";
 
+    static final String ERROR_PAUSED_BEFORE_SAMPLE = "camera preview was paused before the capture sample completed";
+    static final String ERROR_DESTROYED_BEFORE_SAMPLE = "camera preview was destroyed before the capture sample completed";
+    static final String ERROR_SWITCHED_BEFORE_SAMPLE = "camera was switched before the capture sample completed";
+    static final String ERROR_RESTARTED_BEFORE_SAMPLE = "camera preview was restarted before the capture sample completed";
+    static final String ERROR_FAILED_BEFORE_SAMPLE = "camera preview failed before the capture sample completed";
+    /** The reduced use-case set: the preview view had no picture to give. */
+    static final String ERROR_SAMPLE_NO_VIEW_FRAME = "captureSample could not obtain a frame";
+    /** The prefixes the Camera1 backend used for a sample that failed while it was made, or could not be started. */
+    static final String ERROR_SAMPLE_PREFIX = "failed to take snapshot: ";
+    static final String ERROR_SAMPLE_START_PREFIX = "failed to start the snapshot: ";
+
     /** Receives the outcome of every call the session settles. Always called on the main thread. */
     interface Listener {
         void onCameraStarted();
@@ -126,6 +164,11 @@ final class CameraXPreviewSession {
         void onPictureTaken(String value);
 
         void onPictureTakenError(String message);
+
+        /** @param value the sample: a JPEG as base64, whatever {@code storeToFile} says */
+        void onSampleTaken(String value);
+
+        void onSampleTakenError(String message);
     }
 
     /** The options of {@code start()} the session needs. */
@@ -228,6 +271,124 @@ final class CameraXPreviewSession {
         StillImageProcessor.Io io() {
             return null;
         }
+
+        /**
+         * Called on the sample thread with every frame of the analysis stream, before anything
+         * else looks at it.
+         *
+         * @return true to make the frame count as one the camera never delivered
+         */
+        boolean withholdAnalysisFrame(long generation) {
+            return false;
+        }
+
+        /**
+         * Called on the sample thread when the picture of a sample has been copied out of its
+         * source - the frame is closed by then - and before it is encoded.
+         */
+        void beforeSampleEncode(long token) {}
+
+        /** What one delivered sample was made of and how long each step took. Main thread. */
+        void onSampleDelivered(SampleStats stats) {}
+
+        /** @return whether the preview is to count as streaming right now, or null to ask the view */
+        Boolean previewStreaming() {
+            return null;
+        }
+
+        /**
+         * Called at every bind with the still sizes the camera offers.
+         *
+         * @return the sizes to choose from: {@code offered}, or a part of it - a test's way to
+         *         stand for a camera that has no larger still stream
+         */
+        List<int[]> stillSizesOnOffer(List<int[]> offered) {
+            return offered;
+        }
+
+        /**
+         * Called at a bind of a session that has no still requirement, with the order of
+         * preference among the sizes on offer.
+         *
+         * @return the order to use: {@code preferred}, or the same sizes in another order - a
+         *         test's way to stand for a camera whose default still stream is a small one
+         */
+        List<int[]> defaultStillOrder(List<int[]> preferred) {
+            return preferred;
+        }
+    }
+
+    /** One delivered sample, for the diagnostic line and for measurements. */
+    static final class SampleStats {
+
+        long number;
+        long token;
+        long generation;
+        /** {@code analysis} or {@code view}. */
+        String source;
+        boolean front;
+        int quality;
+        /** The size of the source: the analysis frame, or the preview view. */
+        int sourceWidth;
+        int sourceHeight;
+        ImageTransform.Region crop;
+        int rotationDegrees;
+        boolean mirroredBack;
+        int outputWidth;
+        int outputHeight;
+        int bytes;
+        /** True when the analyzer had to be installed for this call. */
+        boolean analyzerInstalledForIt;
+        /** From the admission to the arrival of the frame; for the view source, the copy on the main thread. */
+        long frameMs;
+        /** Copying the frame out of the camera's buffer. */
+        long copyMs;
+        long encodeMs;
+        /** From the admission to the delivery. */
+        long totalMs;
+
+        @Override
+        public String toString() {
+            return (
+                "sample " +
+                number +
+                " g=" +
+                generation +
+                " lens=" +
+                (front ? "front" : "rear") +
+                " source=" +
+                source +
+                " frame=" +
+                sourceWidth +
+                "x" +
+                sourceHeight +
+                " crop=" +
+                crop +
+                " rotationDegrees=" +
+                rotationDegrees +
+                " mirroredBack=" +
+                mirroredBack +
+                " encoded=" +
+                outputWidth +
+                "x" +
+                outputHeight +
+                " quality=" +
+                quality +
+                " bytes=" +
+                bytes +
+                " analyzerInstalledForIt=" +
+                analyzerInstalledForIt +
+                " ms[frame=" +
+                frameMs +
+                " copy=" +
+                copyMs +
+                " encode=" +
+                encodeMs +
+                " total=" +
+                totalMs +
+                "]"
+            );
+        }
     }
 
     /** What is bound right now, for diagnostics and tests. A copy; nothing in it is live. */
@@ -260,6 +421,30 @@ final class CameraXPreviewSession {
         int sensorRotationDegrees = -1;
         int containerChildren;
         PreviewView.ImplementationMode viewMode;
+        /** The longest long edge and the longest short edge among the session's requests; 0 when none. */
+        int stillRequirementLong;
+        int stillRequirementShort;
+        /** The requirement this generation's still stream was chosen for. */
+        int boundRequirementLong;
+        int boundRequirementShort;
+        /** Copies of the preview view taken for samples that are still owned: waiting to be encoded, or being encoded. */
+        int viewPicturesOwned;
+        /** The most that were owned at the same time in this session. */
+        int mostViewPicturesOwned;
+        /** How many were taken in this session. */
+        int viewPicturesEver;
+        /** The requests themselves, {@code 3000x1350+2100x2100}; {@code 0x0} when there is none. */
+        String stillRequirement = "0x0";
+        String boundRequirement = "0x0";
+        /** The still sizes the camera offered at this generation's bind, {@code {width, height}} each. */
+        List<int[]> stillSizesOnOffer;
+        /** True while a capture waits for a larger still stream. */
+        boolean captureParked;
+        /** True while this generation's analyzer is installed. */
+        boolean analyzerInstalled;
+        /** True when this generation's analysis stream has delivered at least one frame. */
+        boolean analysisFrameSeen;
+        boolean sampleInFlight;
 
         @Override
         public String toString() {
@@ -313,7 +498,11 @@ final class CameraXPreviewSession {
                 " viewMode=" +
                 viewMode +
                 " children=" +
-                containerChildren
+                containerChildren +
+                " stillRequirement=" +
+                stillRequirement +
+                " boundFor=" +
+                boundRequirement
             );
         }
     }
@@ -348,9 +537,28 @@ final class CameraXPreviewSession {
         boolean failed;
 
         BindLadder.Configuration configuration;
+        /** The step the bind ladder starts at for this generation. */
+        BindLadder.Configuration firstStep = BindLadder.Configuration.I0;
         Preview preview;
         ImageCapture capture;
         ImageAnalysis analysis;
+        /** The analyzer of {@link #analysis} and the owner of its sample requests; null without an analysis stream. */
+        FrameTap tap;
+        /** The still requirement this generation's still stream was chosen for. */
+        int requiredLong;
+        int requiredShort;
+        /** The session's requests this generation's still stream was chosen for; empty when none. */
+        int[][] required = new int[0][];
+        /**
+         * The order of preference of this generation's still stream. It also holds what the camera
+         * offered at the bind, and it holds nothing of this generation or of the session.
+         */
+        StillStreamFilter stillFilter;
+        /**
+         * The thread this generation's frames are analysed and its samples encoded on. Created
+         * with the first sample; a generation that never samples has none.
+         */
+        ThreadPoolExecutor sampleExecutor;
         Camera camera;
         ViewPort viewPort;
         int width;
@@ -428,6 +636,8 @@ final class CameraXPreviewSession {
         final int rectangleHeight;
         /** Names the camera that takes the picture; null when the generation had none. */
         final String cameraKey;
+        /** How long the call waited for a larger still stream before it was accepted; -1 when it did not. */
+        final long waitedForStillStreamMs;
         /** The job that writes the picture's files, once the still thread has created it. */
         volatile StillImageProcessor.Job job;
 
@@ -439,7 +649,8 @@ final class CameraXPreviewSession {
             boolean front,
             int rectangleWidth,
             int rectangleHeight,
-            String cameraKey
+            String cameraKey,
+            long waitedForStillStreamMs
         ) {
             this.token = token;
             this.number = number;
@@ -449,6 +660,60 @@ final class CameraXPreviewSession {
             this.rectangleWidth = rectangleWidth;
             this.rectangleHeight = rectangleHeight;
             this.cameraKey = cameraKey;
+            this.waitedForStillStreamMs = waitedForStillStreamMs;
+        }
+    }
+
+    /**
+     * A capture that waits for a larger still stream. It has no capture token yet: it is admitted
+     * like any other capture when the generation that was begun for it is ready. Until then it
+     * belongs to that generation - and to the reduced set, should that generation's own bind have
+     * to fall back to it - and whatever ends that generation rejects it.
+     */
+    private static final class ParkedCapture {
+
+        static final long UNASSIGNED = -1L;
+
+        final StillCaptureOptions options;
+        /** {@code SystemClock.elapsedRealtime()} when the call was parked. */
+        final long parkedAt;
+        /**
+         * The one bound of the wait, a point in time on the session's clock, fixed when the call
+         * is parked. The wake-up is scheduled for it and the readiness that would resume the call
+         * is judged by it, whichever of the two runs first; a fall-back to the reduced set and a
+         * replaced surface leave it where it is.
+         */
+        final long deadlineAtMs;
+        /** The generation whose readiness resumes the call. */
+        long generation = UNASSIGNED;
+
+        ParkedCapture(StillCaptureOptions options, long parkedAt, long deadlineAtMs) {
+            this.options = options;
+            this.parkedAt = parkedAt;
+            this.deadlineAtMs = deadlineAtMs;
+        }
+
+        /** The deadline is a point in time, not a place in a queue. */
+        boolean isPastDeadline(long nowMs) {
+            return nowMs >= deadlineAtMs;
+        }
+    }
+
+    /** The wake-up of one sample's deadline. */
+    private final class SampleDeadline implements Runnable {
+
+        final SampleRequestTracker.Request request;
+
+        SampleDeadline(SampleRequestTracker.Request request) {
+            this.request = request;
+        }
+
+        @Override
+        public void run() {
+            if (sampleDeadlineWakeUp == this) {
+                sampleDeadlineWakeUp = null;
+            }
+            onSampleDeadline(request);
         }
     }
 
@@ -472,6 +737,16 @@ final class CameraXPreviewSession {
     private final OperationDeadline deadline = new OperationDeadline(clock, GenerationEvidence.PREVIEW_READY_TIMEOUT_MS);
     private final GenerationEvidence evidence = new GenerationEvidence(coordinator, router, deadline, clock);
     private final CaptureCoordinator captureCoordinator = new CaptureCoordinator();
+    /** The one sample in flight. It has a coordinator of its own: a sample and a still do not exclude each other. */
+    private final SampleCallGate sampleGate = new SampleCallGate(clock);
+    /** The copies of the preview view that are owned by somebody: waiting for a sample thread, or being encoded on one. */
+    private final PictureHandoff.Ledger viewPictures = new PictureHandoff.Ledger();
+    /** The copy of the sample in flight while it waits for the sample thread, with its work and that thread. Main thread only. */
+    private PictureHandoff<Bitmap> pendingViewPicture;
+    private Runnable pendingViewEncode;
+    private ThreadPoolExecutor pendingViewExecutor;
+    /** The largest explicit capture size this session could not serve from the stream it had. Only grows. */
+    private final StillSizePolicy.StickyRequirement stillRequirement = new StillSizePolicy.StickyRequirement();
     private final StillImageProcessor processor;
     private final java.io.File pictureDirectory;
 
@@ -494,6 +769,20 @@ final class CameraXPreviewSession {
     private boolean geometryChangedDuringCapture;
     private boolean ignoredOptionsLogged;
     private long captureCount;
+    /** A capture that waits for a larger still stream; never set while a capture is in flight. Main thread only. */
+    private ParkedCapture parkedCapture;
+    private SampleDeadline sampleDeadlineWakeUp;
+    private Runnable idleReleaseWakeUp;
+    private long sampleCount;
+    /** The sample thread's part of the statistics of the sample in flight; read on the main thread when it is delivered. */
+    private volatile SampleStats sampleStats;
+    /** Counts the captures this session has admitted or parked: a sample can tell whether one began while it waited. */
+    private long captureStarts;
+    /** {@link #captureStarts} when the sample in flight was admitted, and whether a capture was in flight then. */
+    private long captureStartsAtSampleAdmission;
+    private boolean captureBusyAtSampleAdmission;
+    /** The one bound of a capture's wait for a larger still stream. Nothing moves it. */
+    private Runnable parkedCaptureDeadline;
 
     private final View.OnLayoutChangeListener layoutListener = (view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
         if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) {
@@ -624,10 +913,12 @@ final class CameraXPreviewSession {
 
         if (destroyed) {
             abortCapture(ERROR_DESTROYED_BEFORE_CAPTURE);
+            abortSample(ERROR_DESTROYED_BEFORE_SAMPLE);
         } else {
-            // stop() has rejected the call itself; the capture still has to be ended here, and
-            // whatever it has written or is about to write must not stay.
+            // stop() has rejected the calls itself; the capture and the sample still have to be
+            // ended here, and whatever the capture has written or is about to write must not stay.
             endActiveCapture();
+            endSample();
         }
         GenerationEvidence.Cancellation cancellation = evidence.shutDown();
         // Only the session's own timers and its geometry check are cancelled. The handler is not
@@ -635,6 +926,7 @@ final class CameraXPreviewSession {
         // over is waiting in it, and that hand-over is what removes an undelivered picture file.
         cancelDeadlineWakeUps();
         cancelRecoveryWakeUp();
+        cancelIdleRelease();
         main.removeCallbacks(geometryCheck);
         geometryCheckPosted = false;
 
@@ -656,7 +948,7 @@ final class CameraXPreviewSession {
             }
         }
         // A picture still being processed finishes on its thread, finds its capture gone, and
-        // removes whatever it wrote.
+        // removes whatever it wrote. A sample still being encoded finds its request cancelled.
         stillExecutor.shutdown();
         event("session closed" + (destroyed ? " (host destroyed)" : ""));
 
@@ -697,8 +989,10 @@ final class CameraXPreviewSession {
         }
         hostResumed = false;
 
-        // The accepted capture is settled before the camera goes away.
+        // The accepted capture - or the one that waits for a larger still stream - and the sample
+        // in flight are settled before the camera goes away.
         abortCapture(ERROR_PAUSED_BEFORE_CAPTURE);
+        abortSample(ERROR_PAUSED_BEFORE_SAMPLE);
 
         GenerationEvidence.Cancellation cancellation = evidence.pause();
         event("host paused");
@@ -760,7 +1054,7 @@ final class CameraXPreviewSession {
 
     /** @return null when a camera flip may start, otherwise the reason it may not */
     String checkCanFlip() {
-        return router.checkCanFlip(hasCamera(), isPreviewReady(), hostResumed, captureCoordinator.isCaptureInProgress());
+        return router.checkCanFlip(hasCamera(), isPreviewReady(), hostResumed, isCaptureBusy());
     }
 
     View getContainer() {
@@ -789,6 +1083,8 @@ final class CameraXPreviewSession {
         // The flip gate refuses a flip while a capture is in flight; should one be here all the
         // same, it must not be stranded.
         abortCapture(ERROR_SWITCHED_BEFORE_CAPTURE);
+        // A sample does not hold a flip back; the switch ends it.
+        abortSample(ERROR_SWITCHED_BEFORE_SAMPLE);
         front = target;
         openGeneration(GenerationEvidence.Reason.FLIP);
         pump();
@@ -802,6 +1098,9 @@ final class CameraXPreviewSession {
      */
     private Bound openGeneration(GenerationEvidence.Reason reason) {
         Bound previous = current;
+        // A sample belongs to the generation it was admitted on. Whatever replaces that generation
+        // ends it, once, before anything of the generation is touched.
+        abortSample(ERROR_RESTARTED_BEFORE_SAMPLE);
         GenerationEvidence.Generation id = evidence.beginGeneration(reason);
         cancelRecoveryWakeUp();
         if (previous != null) {
@@ -810,6 +1109,17 @@ final class CameraXPreviewSession {
 
         Bound next = new Bound(id, front);
         current = next;
+        ParkedCapture parked = parkedCapture;
+        if (parked != null && parked.generation != ParkedCapture.UNASSIGNED) {
+            if (reason == GenerationEvidence.Reason.FALLBACK && previous != null && parked.generation == previous.id.generation) {
+                // The reduced set is the second step of the same bind: the call waits for it.
+                parked.generation = id.generation;
+            } else {
+                // Nothing replaces a generation a capture is parked on - a flip and a change of the
+                // view port wait for the capture. Should it happen all the same, the call must not hang.
+                abortCapture(ERROR_FAILED_BEFORE_CAPTURE);
+            }
+        }
         event(
             "generation g" +
                 id.generation +
@@ -873,6 +1183,7 @@ final class CameraXPreviewSession {
         evidence.onBinding(first.id.generation);
 
         BindLadder.Result result = BindLadder.bind(
+            first.firstStep,
             (configuration) -> bindUseCases(generation[0], configuration),
             (from, to, reason) -> {
                 Log.w(TAG, "the use-case set " + from + " could not be bound (" + reason + "); binding " + to);
@@ -928,19 +1239,23 @@ final class CameraXPreviewSession {
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
             .setJpegQuality(SOURCE_JPEG_QUALITY)
             .setFlashMode(ImageCapture.FLASH_MODE_OFF)
-            .setResolutionSelector(stillSelector(wide))
+            .setResolutionSelector(stillSelectorFor(g, wide, width, height))
             .setTargetRotation(rotation)
             .build();
 
         ImageAnalysis analysis = null;
+        FrameTap tap = null;
         if (configuration == BindLadder.Configuration.I0) {
-            // Bound without an analyzer: it delivers nothing yet, but the stream combination is the
-            // one the finished backend will run with.
+            // Bound without an analyzer: the stream delivers nothing until the first sample is
+            // asked for, but the stream combination is the final one from the start, so that the
+            // first sample does not cost a reconfiguration of the camera.
             analysis = new ImageAnalysis.Builder()
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .setResolutionSelector(analysisSelector(wide))
                 .setTargetRotation(rotation)
                 .build();
+            // One analyzer and one tracker for this use-case instance, and for no other.
+            tap = new FrameTap(g.id.generation, sampleSink, clock);
         }
 
         final long number = g.id.generation;
@@ -964,6 +1279,7 @@ final class CameraXPreviewSession {
         g.preview = preview;
         g.capture = capture;
         g.analysis = analysis;
+        g.tap = tap;
         g.camera = camera;
         g.viewPort = viewPort;
         g.width = width;
@@ -978,8 +1294,22 @@ final class CameraXPreviewSession {
     private void retire(Bound g) {
         stopObservingCameraState(g);
         retireSlot(g);
+        if (g.tap != null) {
+            // Every way here has ended the sample in flight already; should one still wait on this
+            // generation's stream, it is ended now and not left to its deadline.
+            if (sampleGate.waitsOn(g.tap.tracker)) {
+                abortSample(ERROR_RESTARTED_BEFORE_SAMPLE);
+            }
+            g.tap.tracker.retire();
+        }
         if (g.analysis != null) {
+            // On this generation's own use case: a newer generation has another instance and
+            // another analyzer, which this cannot touch.
             g.analysis.clearAnalyzer();
+        }
+        if (g.stillFilter != null) {
+            // CameraX keeps the configuration of an unbound use case, and so this filter.
+            g.stillFilter.detach();
         }
         if (g.preview != null) {
             g.preview.setSurfaceProvider(null);
@@ -992,6 +1322,35 @@ final class CameraXPreviewSession {
         g.capture = null;
         g.analysis = null;
         g.camera = null;
+        // g.tap stays: a frame that is still on its way finds a tracker that has ended.
+        if (g.sampleExecutor != null) {
+            if (pendingViewExecutor == g.sampleExecutor) {
+                // Every way here has ended the sample in flight; should its picture still wait
+                // for this generation's thread, it is given up now.
+                releaseViewPicture();
+            }
+            // What runs on it now finishes, finds its request cancelled and delivers nothing.
+            g.sampleExecutor.shutdown();
+            g.sampleExecutor = null;
+        }
+    }
+
+    /**
+     * The sample thread of a generation. Each generation has its own - apart from the still
+     * thread, so that a large still being processed does not delay a sample, and apart from every
+     * other generation's, so that an encode of an earlier generation that is still running cannot
+     * hold back a frame of this one.
+     */
+    private static ThreadPoolExecutor sampleExecutorOf(final Bound g) {
+        if (g.sampleExecutor == null) {
+            final String name = "camera-preview-sample-g" + g.id.generation;
+            // One thread and a queue, as a single-thread executor has; made here so that work that
+            // nobody wants any more can be taken off the queue again.
+            g.sampleExecutor = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<Runnable>(), (runnable) ->
+                new Thread(runnable, name)
+            );
+        }
+        return g.sampleExecutor;
     }
 
     /** A generation that will not become ready gives its camera back but stays the current one. */
@@ -1033,7 +1392,7 @@ final class CameraXPreviewSession {
                 Log.e(TAG, "preview session failed: " + reason);
                 event("surface re-request limit exceeded on g" + number);
                 cancelRecoveryWakeUp();
-                abortCapture(ERROR_FAILED_BEFORE_CAPTURE);
+                failInFlight();
                 releaseAfterFailure(g);
                 notifyFailure(decision.failedOperation, reason);
             } else {
@@ -1144,6 +1503,23 @@ final class CameraXPreviewSession {
                 Log.d(TAG, "preview session " + token.session + " became ready with no operation waiting on it");
                 break;
         }
+        // A capture that waited for this generation's larger still stream is admitted now, like
+        // any other capture. Only the readiness of the generation it is parked on gets here: an
+        // event of anything older was dropped above.
+        ParkedCapture parked = parkedCapture;
+        if (parked != null && parked.generation == token.generation && parked.isPastDeadline(clock.nowMs())) {
+            // Ready, but after the call's bound - its wake-up is due and has not run yet because
+            // this was queued before it. The call is rejected as that wake-up would reject it: no
+            // picture is taken for a caller who was to have an answer by now. The preview that has
+            // just become ready stays as it is.
+            expireParkedCapture(parked);
+        } else if (parked != null && parked.generation == token.generation) {
+            parkedCapture = null;
+            cancelParkedCaptureDeadline();
+            long waited = SystemClock.elapsedRealtime() - parked.parkedAt;
+            event("capture resumed on g" + token.generation + " after " + waited + " ms");
+            shoot(parked.options, waited);
+        }
         // The device may have been turned while this generation was being bound.
         requestGeometryCheck();
     }
@@ -1151,7 +1527,7 @@ final class CameraXPreviewSession {
     /** The deadline of a waiting call has passed: the generation gives its camera back and the call is rejected. */
     private void timeOut(PreviewOperationRouter.Operation operation) {
         cancelRecoveryWakeUp();
-        abortCapture(ERROR_FAILED_BEFORE_CAPTURE);
+        failInFlight();
         Bound g = current;
         if (g != null) {
             releaseAfterFailure(g);
@@ -1175,8 +1551,9 @@ final class CameraXPreviewSession {
         // A session can fail "during start-up" while a capture is in flight: a ready preview
         // accepted the capture, the camera then asked for a new surface - which makes the session
         // not ready until that surface shows a frame - and the failure arrived in between. The
-        // capture belongs to the generation that has just failed and is settled here, once.
-        abortCapture(ERROR_FAILED_BEFORE_CAPTURE);
+        // capture belongs to the generation that has just failed and is settled here, once. So is
+        // a capture that was waiting for this generation's larger still stream, and a sample.
+        failInFlight();
         if (g != null) {
             releaseAfterFailure(g);
             // The camera never became available to this session.
@@ -1260,7 +1637,7 @@ final class CameraXPreviewSession {
             }
             Log.e(TAG, "preview session " + session + " did not show a frame within its recovery wait; it is marked failed");
             event("recovery wait of session " + session + " expired");
-            abortCapture(ERROR_FAILED_BEFORE_CAPTURE);
+            failInFlight();
             Bound g = current;
             if (g != null) {
                 releaseAfterFailure(g);
@@ -1322,7 +1699,7 @@ final class CameraXPreviewSession {
         Log.e(TAG, "fatal camera error " + code + " on g" + number + "; the preview session is marked failed");
         event("fatal camera error on g" + number);
         cancelRecoveryWakeUp();
-        abortCapture(ERROR_FAILED_BEFORE_CAPTURE);
+        failInFlight();
         releaseAfterFailure(g);
     }
 
@@ -1370,8 +1747,9 @@ final class CameraXPreviewSession {
         if (!shapeChanged && !rotationChanged) {
             return;
         }
-        if (captureCoordinator.isCaptureInProgress()) {
+        if (isCaptureBusy()) {
             // The capture in flight keeps the geometry it was accepted with; the rebind follows it.
+            // A capture that waits for a larger still stream is treated the same.
             geometryChangedDuringCapture = true;
             event("view port change deferred: a capture is in flight");
             return;
@@ -1447,12 +1825,168 @@ final class CameraXPreviewSession {
      */
     void takePicture(final StillCaptureOptions options) {
         checkMainThread();
+        if (parkedCapture != null) {
+            // The bridge never gets here: while a capture waits for a larger still stream the
+            // preview is not ready, and the bridge refuses a second capture for that before it
+            // asks the session. A host that calls the session directly is told, as for any second
+            // capture, through the one error callback there is; the waiting capture stays parked
+            // and is admitted when its generation is ready. A host with a single pending-call slot,
+            // like the bridge, therefore has to do what the bridge does and not call here.
+            reportCaptureError(CaptureCoordinator.ERROR_CAPTURE_IN_PROGRESS);
+            return;
+        }
+        final Bound g = current;
+        // Only a call that would be admitted now can ask for a larger still stream; every other
+        // one is refused below with the reason it has always been refused with.
+        if (captureCoordinator.checkCanCapture(hasCamera(), isPreviewReady(), hostResumed) == null && needsLargerStillStream(g, options)) {
+            parkForLargerStillStream(g, options);
+            return;
+        }
+        shoot(options, -1L);
+    }
+
+    /**
+     * Decides whether {@code options} asks for more than the bound still stream can give and a
+     * rebind would give more. A request the bound stream cannot serve is added to the session's
+     * requirement here either way, so every later bind chooses its still stream for it as well. A
+     * request the bound stream serves is not: after a change of the rectangle it is served from
+     * what is bound then, or raises the requirement like any first request.
+     */
+    private boolean needsLargerStillStream(Bound g, StillCaptureOptions options) {
+        int[] box = StillSizePolicy.requestBox(options.width, options.height);
+        ResolutionInfo info = g != null && g.capture != null ? g.capture.getResolutionInfo() : null;
+        if (box == null || info == null) {
+            return false;
+        }
+        Rect crop = info.getCropRect();
+        if (StillSizePolicy.isCovered(crop.width(), crop.height(), options.width, options.height)) {
+            // The visible part of the bound stream holds every pixel the request can use.
+            return false;
+        }
+        if (StillSizePolicy.StickyRequirement.contains(g.required, box)) {
+            // This generation's stream was chosen for a requirement that holds this request: it
+            // is the most the camera gives for it. The capture goes ahead and returns the visible
+            // part as it is.
+            return false;
+        }
+        stillRequirement.raise(box);
+        int[][] required = stillRequirement.boxes();
+        Size bound = info.getResolution();
+        boolean another = StillStreamSelection.wouldGiveMore(
+            g.stillFilter != null ? g.stillFilter.sizesOnOffer() : null,
+            g.stillFilter != null ? g.stillFilter.rotationOfTheSizes() : 0,
+            g.width,
+            g.height,
+            required,
+            bound.getWidth(),
+            bound.getHeight(),
+            crop.width(),
+            crop.height()
+        );
+        if (!another) {
+            Log.i(
+                TAG,
+                "capture: the requested size " +
+                    options.width +
+                    "x" +
+                    options.height +
+                    " needs more than the visible part " +
+                    crop.width() +
+                    "x" +
+                    crop.height() +
+                    " of the bound still stream " +
+                    bound +
+                    ", and this camera offers no still stream that would give more for this rectangle; no rebind"
+            );
+        }
+        return another;
+    }
+
+    /**
+     * Begins a generation with a still stream chosen for the raised requirement and holds the call
+     * until that generation is ready. No capture token exists yet.
+     */
+    private void parkForLargerStillStream(Bound g, StillCaptureOptions options) {
+        ResolutionInfo info = g.capture.getResolutionInfo();
+        Log.i(
+            TAG,
+            "capture: the requested size " +
+                options.width +
+                "x" +
+                options.height +
+                " needs more than the visible part " +
+                (info != null ? info.getCropRect().width() + "x" + info.getCropRect().height() : "?") +
+                " of the bound still stream " +
+                (info != null ? info.getResolution() : "?") +
+                "; binding a larger still stream for the requirement " +
+                StillSizePolicy.StickyRequirement.describe(stillRequirement.boxes()) +
+                " and holding the call until it is ready"
+        );
+        // The wait has one bound, a point in time fixed now: the time a start() or a flip() may
+        // take to show its first frame. A camera that asks for another surface gives the generation
+        // a new wait of its own; it does not give this call more time. The wake-up below and the
+        // readiness that would resume the call both go by this one value.
+        final ParkedCapture parked = new ParkedCapture(
+            options,
+            SystemClock.elapsedRealtime(),
+            clock.nowMs() + GenerationEvidence.PREVIEW_READY_TIMEOUT_MS
+        );
+        parkedCapture = parked;
+        captureStarts++;
+        cancelParkedCaptureDeadline();
+        parkedCaptureDeadline = () -> {
+            parkedCaptureDeadline = null;
+            if (parkedCapture == parked) {
+                expireParkedCapture(parked);
+            }
+        };
+        // The same clock the deadline was computed with.
+        main.postAtTime(parkedCaptureDeadline, parked.deadlineAtMs);
+        // Ends a sample in flight, retires the generation, and arms the bounded wait of a
+        // generation nobody else waits for: when that runs out the session has failed, and the
+        // parked call is rejected with it.
+        Bound next = openGeneration(GenerationEvidence.Reason.STILL_STREAM);
+        parked.generation = next.id.generation;
+        event("capture parked for g" + next.id.generation);
+        pump();
+    }
+
+    /**
+     * The bound of a parked call has passed and the call is still parked: it is rejected, once,
+     * with the message of a preview that failed before the capture. Nothing else changes - the
+     * generation the call waited for goes on to become ready, or to fail, by its own rules.
+     */
+    private void expireParkedCapture(ParkedCapture parked) {
+        Log.e(
+            TAG,
+            "the larger still stream was not ready within " +
+                GenerationEvidence.PREVIEW_READY_TIMEOUT_MS +
+                " ms of the capture that waits for it"
+        );
+        event("parked capture reached its deadline");
+        abortCapture(ERROR_FAILED_BEFORE_CAPTURE);
+    }
+
+    private void cancelParkedCaptureDeadline() {
+        if (parkedCaptureDeadline != null) {
+            main.removeCallbacks(parkedCaptureDeadline);
+            parkedCaptureDeadline = null;
+        }
+    }
+
+    /**
+     * Admits and starts a capture on the current generation.
+     *
+     * @param waitedForStillStreamMs how long the call was parked before, or -1
+     */
+    private void shoot(final StillCaptureOptions options, long waitedForStillStreamMs) {
         final Bound g = current;
         final long token = captureCoordinator.beginCapture(hasCamera(), isPreviewReady(), hostResumed, this::reportCaptureError);
         if (token == CaptureCoordinator.NO_CAPTURE) {
             return;
         }
         final long number = ++captureCount;
+        captureStarts++;
         final ImageTransform.Described stream = describeStillStream(g);
         // The camera is named here, once, on the thread that owns it.
         final String cameraKey = cameraKeyOf(g);
@@ -1465,7 +1999,8 @@ final class CameraXPreviewSession {
             g != null && g.front,
             g != null ? g.width : 0,
             g != null ? g.height : 0,
-            cameraKey
+            cameraKey,
+            waitedForStillStreamMs
         );
         activeCapture = capture;
 
@@ -1598,6 +2133,9 @@ final class CameraXPreviewSession {
      * @return the token that was ended, or {@link CaptureCoordinator#NO_CAPTURE}
      */
     private long endActiveCapture() {
+        // A call that waits for a larger still stream has no token and has written nothing.
+        parkedCapture = null;
+        cancelParkedCaptureDeadline();
         long token = captureCoordinator.abortActiveCapture();
         ActiveCapture ended = activeCapture;
         activeCapture = null;
@@ -1608,6 +2146,17 @@ final class CameraXPreviewSession {
             }
         }
         return token;
+    }
+
+    /** @return true while a capture is in flight or waits for a larger still stream */
+    private boolean isCaptureBusy() {
+        return parkedCapture != null || captureCoordinator.isCaptureInProgress();
+    }
+
+    /** A failure of the session ends whatever is in flight, each with its own message, each once. */
+    private void failInFlight() {
+        abortCapture(ERROR_FAILED_BEFORE_CAPTURE);
+        abortSample(ERROR_FAILED_BEFORE_SAMPLE);
     }
 
     /** @return the key that names the camera of a generation, or null when it has none. Main thread only. */
@@ -1669,15 +2218,29 @@ final class CameraXPreviewSession {
     }
 
     private void afterCapture() {
-        if (geometryChangedDuringCapture && !captureCoordinator.isCaptureInProgress()) {
+        if (isCaptureBusy()) {
+            return;
+        }
+        if (geometryChangedDuringCapture) {
             geometryChangedDuringCapture = false;
             requestGeometryCheck();
         }
     }
 
-    /** @return true when a capture was in flight and has been rejected with {@code reason} */
+    /**
+     * @return true when a capture was in flight, or was waiting for a larger still stream, and has
+     *         been rejected with {@code reason}
+     */
     private boolean abortCapture(String reason) {
+        ParkedCapture parked = parkedCapture;
         long token = endActiveCapture();
+        if (parked != null) {
+            Log.w(TAG, "rejecting the capture that waited for the still stream of g" + parked.generation + ": " + reason);
+            event("parked capture rejected");
+            reportCaptureError(reason);
+            afterCapture();
+            return true;
+        }
         if (token == CaptureCoordinator.NO_CAPTURE) {
             return false;
         }
@@ -1759,11 +2322,22 @@ final class CameraXPreviewSession {
                     options.width +
                     "x" +
                     options.height +
-                    " is larger than the visible part of the current still stream (" +
+                    " asks for more than this camera supplies for this preview rectangle: the visible part of the bound still stream " +
+                    nominalWidth +
+                    "x" +
+                    nominalHeight +
+                    " is " +
+                    job.crop +
+                    ", and the picture returned is that part, " +
                     plan.displayedWidth +
                     "x" +
                     plan.displayedHeight +
-                    "); capped at that size. Larger still streams on demand are not available in this build (migration stage 2)"
+                    " as displayed (encoded " +
+                    plan.outputWidth +
+                    "x" +
+                    plan.outputHeight +
+                    "); the session's still requirement is " +
+                    StillSizePolicy.StickyRequirement.describe(stillRequirement.boxes())
             );
         }
         Log.i(
@@ -1838,6 +2412,12 @@ final class CameraXPreviewSession {
                 plan.mirror +
                 " bytes=" +
                 job.encodedBytes +
+                " limitedByCrop=" +
+                plan.size.limitedByCrop +
+                " stillRequirement=" +
+                StillSizePolicy.StickyRequirement.describe(stillRequirement.boxes()) +
+                " waitedForStillStreamMs=" +
+                capture.waitedForStillStreamMs +
                 " ms[shot=" +
                 (deliveredAt - acceptedAt) +
                 " decode=" +
@@ -1864,6 +2444,458 @@ final class CameraXPreviewSession {
                 (job.nativeHeapAtStart / 1024) +
                 "]"
         );
+    }
+
+    // ------------------------------------------------------------------ samples
+
+    /** The sample thread's end of every generation's analyzer. */
+    private final FrameTap.Sink sampleSink = new FrameTap.Sink() {
+        @Override
+        public boolean withhold(long generation) {
+            return hooks.withholdAnalysisFrame(generation);
+        }
+
+        @Override
+        public void onClaimed(FrameTap tap, SampleRequestTracker.Claim<FrameTap.Frame> claim) {
+            encodeAnalysisSample(claim);
+        }
+    };
+
+    /**
+     * Takes one sample. The caller has validated {@code quality}. The outcome is reported through
+     * {@link Listener#onSampleTaken(String)} or {@link Listener#onSampleTakenError(String)},
+     * exactly once.
+     */
+    void takeSample(final int quality) {
+        checkMainThread();
+        final Bound g = current;
+        final FrameTap tap = g != null && g.bound && !g.failed && g.analysis != null ? g.tap : null;
+        final SampleRequestTracker.Request request = sampleGate.admit(
+            hasCamera(),
+            isPreviewReady(),
+            hostResumed,
+            quality,
+            tap != null ? tap.tracker : null,
+            this::reportSampleError
+        );
+        if (request == null) {
+            return;
+        }
+        final SampleStats stats = new SampleStats();
+        stats.number = ++sampleCount;
+        stats.token = request.token;
+        stats.generation = g.id.generation;
+        stats.front = g.front;
+        stats.quality = quality;
+        sampleStats = stats;
+        captureStartsAtSampleAdmission = captureStarts;
+        captureBusyAtSampleAdmission = isCaptureBusy();
+        // The one deadline of the call starts here. It covers the wait for a frame, the processing
+        // and the delivery, and nothing that follows moves it.
+        armSampleDeadline(request);
+
+        if (tap == null) {
+            sampleFromPreviewView(g, request, stats);
+            return;
+        }
+        stats.source = "analysis";
+        try {
+            // From here the next frame of this generation's stream is claimed for the request.
+            tap.tracker.admit(request);
+            if (!tap.tracker.isAnalyzerInstalled()) {
+                // Installing the analyzer is what makes the stream deliver frames at all.
+                g.analysis.setAnalyzer(sampleExecutorOf(g), tap);
+                tap.tracker.claimAnalyzerInstall();
+                stats.analyzerInstalledForIt = true;
+                event("analyzer installed on g" + g.id.generation);
+            }
+        } catch (RuntimeException exception) {
+            failSample(request, ERROR_SAMPLE_START_PREFIX + CaptureCoordinator.describe(exception));
+        }
+    }
+
+    /**
+     * Sample thread. A frame was claimed for a request; the frame itself is closed already and
+     * {@code claim.copy} holds its pixels. Nothing here reads a generation.
+     */
+    private void encodeAnalysisSample(SampleRequestTracker.Claim<FrameTap.Frame> claim) {
+        final SampleRequestTracker.Request request = claim.request;
+        final FrameTap.Frame frame = claim.copy;
+        final SampleStats stats = statsOf(request);
+        String value = null;
+        String error = null;
+        try {
+            if (claim.failure != null) {
+                throw claim.failure;
+            }
+            if (frame == null || request.isCancelled()) {
+                // The request was ended while its frame was on the way. It has been settled.
+                return;
+            }
+            stats.frameMs = frame.arrivedAtMs - request.admittedAtMs;
+            stats.copyMs = frame.copyMs;
+            hooks.beforeSampleEncode(request.token);
+            if (request.isCancelled()) {
+                return;
+            }
+            ImageTransform.Region crop = ImageTransform.clampToBuffer(frame.crop, frame.width, frame.height);
+            // Never mirrored: the frames of the analysis stream are not, for either camera.
+            ImageTransform.Plan plan = ImageTransform.planSample(crop, frame.rotationDegrees, false);
+            long mark = SystemClock.uptimeMillis();
+            byte[] jpeg = SampleEncoder.encode(frame.pixels, plan, request.quality);
+            stats.encodeMs = SystemClock.uptimeMillis() - mark;
+            stats.sourceWidth = frame.width;
+            stats.sourceHeight = frame.height;
+            stats.crop = crop;
+            stats.rotationDegrees = plan.pixelRotationDegrees;
+            stats.outputWidth = plan.outputWidth;
+            stats.outputHeight = plan.outputHeight;
+            stats.bytes = jpeg.length;
+            if (request.isCancelled()) {
+                return;
+            }
+            value = SampleEncoder.toBase64(jpeg);
+        } catch (Throwable thrown) {
+            error = ERROR_SAMPLE_PREFIX + CaptureCoordinator.describe(thrown);
+        } finally {
+            if (frame != null) {
+                frame.pixels.recycle();
+            }
+        }
+        postSampleOutcome(request, value, error, stats);
+    }
+
+    /**
+     * The reduced use-case set has no analysis stream. The sample is what the current slot's view
+     * shows: copied here, on the main thread - the view is a texture view, so this is a copy of a
+     * texture and not a blocking read-back of a surface - and encoded on the sample thread. Its
+     * resolution is the preview rectangle's, not a camera stream's.
+     */
+    private void sampleFromPreviewView(Bound g, final SampleRequestTracker.Request request, final SampleStats stats) {
+        stats.source = "view";
+        long mark = SystemClock.uptimeMillis();
+        Bitmap copied = null;
+        String failure = null;
+        try {
+            Slot slot = g.slot;
+            copied = slot != null ? slot.view.getBitmap() : null;
+        } catch (RuntimeException | OutOfMemoryError thrown) {
+            failure = ERROR_SAMPLE_PREFIX + CaptureCoordinator.describe(thrown);
+        }
+        // For this source the "frame" time is the copy on the main thread.
+        stats.frameMs = SystemClock.uptimeMillis() - mark;
+        if (copied == null || copied.getWidth() < 1 || copied.getHeight() < 1) {
+            failSample(request, failure != null ? failure : ERROR_SAMPLE_NO_VIEW_FRAME);
+            return;
+        }
+        // The view shows a front camera mirrored; a sample never is, so that picture is turned back.
+        final boolean mirrorBack = g.front;
+        // From here the copy has one owner at a time: this hand-off until the sample thread takes
+        // it, the sample thread afterwards. Whatever settles the call first gives the copy up at
+        // once (releaseViewPicture), also while the sample thread is busy with something else.
+        final PictureHandoff<Bitmap> handoff = new PictureHandoff<>(copied, Bitmap::recycle, viewPictures);
+        final Runnable encode = () -> encodeViewSample(request, handoff, mirrorBack, stats);
+        ThreadPoolExecutor executor = sampleExecutorOf(g);
+        pendingViewPicture = handoff;
+        pendingViewEncode = encode;
+        pendingViewExecutor = executor;
+        try {
+            executor.execute(encode);
+        } catch (RuntimeException rejected) {
+            releaseViewPicture();
+            failSample(request, ERROR_SAMPLE_PREFIX + CaptureCoordinator.describe(rejected));
+        }
+    }
+
+    /**
+     * Main thread. The sample call was settled, or its generation ends: the copy of the view that
+     * still waits for the sample thread is recycled now and its work is taken off that thread's
+     * queue. A copy the sample thread is already working on is left to it.
+     */
+    private void releaseViewPicture() {
+        PictureHandoff<Bitmap> handoff = pendingViewPicture;
+        if (handoff == null) {
+            return;
+        }
+        Runnable encode = pendingViewEncode;
+        ThreadPoolExecutor executor = pendingViewExecutor;
+        pendingViewPicture = null;
+        pendingViewEncode = null;
+        pendingViewExecutor = null;
+        if (handoff.release()) {
+            if (executor != null && encode != null) {
+                executor.remove(encode);
+            }
+            event("view picture released before its encode");
+        }
+    }
+
+    /** Sample thread. */
+    private void encodeViewSample(
+        SampleRequestTracker.Request request,
+        PictureHandoff<Bitmap> handoff,
+        boolean mirrorBack,
+        SampleStats stats
+    ) {
+        final Bitmap pixels = handoff.take();
+        if (pixels == null) {
+            // Given up while it waited: the call it was copied for has been settled.
+            return;
+        }
+        String value = null;
+        String error = null;
+        try {
+            if (request.isCancelled()) {
+                return;
+            }
+            hooks.beforeSampleEncode(request.token);
+            if (request.isCancelled()) {
+                return;
+            }
+            ImageTransform.Region whole = new ImageTransform.Region(0, 0, pixels.getWidth(), pixels.getHeight());
+            // What the view shows is upright already.
+            ImageTransform.Plan plan = ImageTransform.planSample(whole, 0, mirrorBack);
+            long mark = SystemClock.uptimeMillis();
+            byte[] jpeg = SampleEncoder.encode(pixels, plan, request.quality);
+            stats.encodeMs = SystemClock.uptimeMillis() - mark;
+            stats.sourceWidth = pixels.getWidth();
+            stats.sourceHeight = pixels.getHeight();
+            stats.crop = whole;
+            stats.rotationDegrees = 0;
+            stats.mirroredBack = mirrorBack;
+            stats.outputWidth = plan.outputWidth;
+            stats.outputHeight = plan.outputHeight;
+            stats.bytes = jpeg.length;
+            if (request.isCancelled()) {
+                return;
+            }
+            value = SampleEncoder.toBase64(jpeg);
+        } catch (Throwable thrown) {
+            error = ERROR_SAMPLE_PREFIX + CaptureCoordinator.describe(thrown);
+        } finally {
+            // The sample thread took it, so the sample thread recycles it: never anyone else.
+            handoff.done(pixels);
+        }
+        postSampleOutcome(request, value, error, stats);
+    }
+
+    /** @return the statistics of {@code request} when it is the one in flight, otherwise a scratch object */
+    private SampleStats statsOf(SampleRequestTracker.Request request) {
+        SampleStats known = sampleStats;
+        return known != null && known.token == request.token ? known : new SampleStats();
+    }
+
+    private void postSampleOutcome(
+        final SampleRequestTracker.Request request,
+        final String value,
+        final String error,
+        final SampleStats stats
+    ) {
+        main.post(() -> {
+            // Only the request that is still the active one may settle the call. A late outcome of
+            // a request that was aborted, or that passed its deadline, finds another token or none.
+            SampleCallGate.Settlement settlement =
+                error == null ? sampleGate.onResult(request.token) : sampleGate.onFailure(request.token, error);
+            if (!settlement.isSettled()) {
+                Log.d(TAG, "dropping the outcome of sample token " + request.token + ": the request is no longer the active one");
+                return;
+            }
+            settleSample(settlement, value, stats);
+        });
+    }
+
+    /** Main thread. Carries out what the gate decided for the call in flight, and what follows from it. */
+    private void settleSample(SampleCallGate.Settlement settlement, String value, SampleStats stats) {
+        // Whatever settled the call: a copy of the view that still waits for the sample thread is
+        // of no use to anybody now.
+        releaseViewPicture();
+        cancelSampleDeadline();
+        sampleStats = null;
+        // The generation the request was admitted on: anything that replaces a generation ends
+        // its sample first, so a request that is settled here was admitted on this one.
+        Bound g = current;
+        if (settlement.expiry != null) {
+            Log.e(
+                TAG,
+                "sample token " + settlement.request.token + " reached its deadline: " + settlement.message + " (" + settlement.expiry + ")"
+            );
+            event("sample deadline expired: " + settlement.expiry);
+        }
+        if (settlement.verdict == SampleCallGate.Verdict.RESOLVE) {
+            if (stats != null) {
+                stats.totalMs = clock.nowMs() - settlement.request.admittedAtMs;
+                Log.i(TAG, stats.toString());
+                hooks.onSampleDelivered(stats);
+            }
+            listener.onSampleTaken(value);
+        } else {
+            reportSampleError(settlement.message);
+        }
+        if (closed) {
+            return;
+        }
+        // The stream stays active for a while, so that a sample that follows soon does not wait
+        // for it to start again; then it is released.
+        scheduleIdleRelease();
+        if (settlement.expiry == SampleRequestTracker.Expiry.NO_FRAME_EVER) {
+            switchSamplesToThePreviewView(g);
+        }
+    }
+
+    private void failSample(SampleRequestTracker.Request request, String message) {
+        SampleCallGate.Settlement settlement = sampleGate.onFailure(request.token, message);
+        if (settlement.isSettled()) {
+            settleSample(settlement, null, null);
+        }
+    }
+
+    private void armSampleDeadline(SampleRequestTracker.Request request) {
+        cancelSampleDeadline();
+        sampleDeadlineWakeUp = new SampleDeadline(request);
+        // The same clock the deadline was computed with.
+        main.postAtTime(sampleDeadlineWakeUp, request.deadlineAtMs);
+    }
+
+    private void cancelSampleDeadline() {
+        if (sampleDeadlineWakeUp != null) {
+            main.removeCallbacks(sampleDeadlineWakeUp);
+            sampleDeadlineWakeUp = null;
+        }
+    }
+
+    private void onSampleDeadline(SampleRequestTracker.Request request) {
+        SampleCallGate.Settlement settlement = sampleGate.onDeadline(request);
+        if (settlement.isSettled()) {
+            settleSample(settlement, null, null);
+        }
+    }
+
+    /** @return true when a sample was in flight and has been rejected with {@code reason} */
+    private boolean abortSample(String reason) {
+        SampleRequestTracker.Request request = endSample();
+        if (request == null) {
+            return false;
+        }
+        Log.w(TAG, "aborting sample token " + request.token + ": " + reason);
+        reportSampleError(reason);
+        return true;
+    }
+
+    /**
+     * Ends the sample in flight without reporting anything: its token is retired, its request is
+     * cancelled - so a frame is not claimed for it, or its encode stops at the next step - and its
+     * deadline is disarmed.
+     *
+     * @return the request that was ended, or null
+     */
+    private SampleRequestTracker.Request endSample() {
+        SampleRequestTracker.Request request = sampleGate.abort();
+        cancelSampleDeadline();
+        releaseViewPicture();
+        sampleStats = null;
+        return request;
+    }
+
+    private void reportSampleError(String message) {
+        Log.e(TAG, "sample failed: " + message);
+        listener.onSampleTakenError(message);
+    }
+
+    /**
+     * A sample's deadline passed on an analysis stream that has never delivered a frame. That call
+     * was rejected; the calls after it must not meet the same end. The reduced use-case set is
+     * bound - a new generation - and samples are taken from the preview view until the next
+     * generation, which tries the analysis stream again. A stream that has delivered a frame
+     * before, or an encode that was slow, never gets here.
+     *
+     * <p>"The analysis stream is dead" is concluded only from a wait during which the camera was
+     * otherwise working. No frame says nothing about that one stream when a capture was in flight
+     * at any time while the sample waited - a capture can hold the other streams back for as long
+     * as it takes - or when the preview itself is not streaming, as while the camera is being
+     * reopened after another client took it. Then nothing is rebound: the generation stays, and
+     * the next sample that waits in vain while the camera works decides.
+     *
+     * <p>When each of the three is read. "Never delivered a frame" is decided against the request's
+     * deadline itself, a point in time ({@link SampleRequestTracker#expire}): a frame that arrives
+     * after that point, while this has not run yet, changes neither the message nor this verdict.
+     * "A capture was in flight" covers the whole wait, from the sample's admission to this moment.
+     * "The preview is streaming" is read once, here, on the main thread, at the moment the
+     * deadline is handled - by the deadline's own wake-up, or by a late result when that is handled
+     * first - which is later than the deadline itself when the main thread was busy. It is the
+     * state at that moment, not a record of the wait: a preview that stopped and started again
+     * while the sample waited is taken as streaming.
+     */
+    private void switchSamplesToThePreviewView(Bound g) {
+        if (closed || g == null || g != current || g.failed || !g.bound || !hostResumed || evidence.isFailed()) {
+            return;
+        }
+        if (captureBusyAtSampleAdmission || captureStarts != captureStartsAtSampleAdmission || isCaptureBusy()) {
+            event("sample source kept: a capture was in flight while the sample waited");
+            return;
+        }
+        if (!isPreviewStreaming(g)) {
+            event("sample source kept: the preview is not streaming");
+            return;
+        }
+        Log.w(
+            TAG,
+            "the analysis stream of g" +
+                g.id.generation +
+                " delivered no frame within " +
+                SampleRequestTracker.DEADLINE_MS +
+                " ms of the first sample that waited for one, while the preview was streaming and no capture was in flight; binding the reduced use-case set. Samples are taken from the preview view, at its resolution, until the next bind"
+        );
+        Bound next = openGeneration(GenerationEvidence.Reason.SAMPLE_SOURCE);
+        next.firstStep = BindLadder.Configuration.I1;
+        pump();
+    }
+
+    /** @return true while the view of the generation's current slot reports that it is drawing camera frames */
+    private boolean isPreviewStreaming(Bound g) {
+        Boolean forced = hooks.previewStreaming();
+        if (forced != null) {
+            return forced;
+        }
+        Slot slot = g.slot;
+        return slot != null && slot.source.getValue() == PreviewView.StreamState.STREAMING;
+    }
+
+    private void scheduleIdleRelease() {
+        cancelIdleRelease();
+        Bound g = current;
+        if (g == null || g.tap == null || !g.tap.tracker.isAnalyzerInstalled()) {
+            return;
+        }
+        final FrameTap tap = g.tap;
+        final long seq = tap.tracker.activitySeq();
+        idleReleaseWakeUp = () -> {
+            idleReleaseWakeUp = null;
+            releaseAnalyzerIfIdle(tap, seq);
+        };
+        main.postDelayed(idleReleaseWakeUp, SampleRequestTracker.IDLE_RELEASE_MS);
+    }
+
+    private void cancelIdleRelease() {
+        if (idleReleaseWakeUp != null) {
+            main.removeCallbacks(idleReleaseWakeUp);
+            idleReleaseWakeUp = null;
+        }
+    }
+
+    /**
+     * Clears the analyzer when the stream has been idle since the release was scheduled: the
+     * generation is still the current one, no sample was admitted meanwhile and none is waiting.
+     */
+    private void releaseAnalyzerIfIdle(FrameTap tap, long seq) {
+        Bound g = current;
+        if (closed || g == null || g.tap != tap || g.analysis == null) {
+            return;
+        }
+        if (!tap.tracker.releaseIfIdle(seq)) {
+            return;
+        }
+        g.analysis.clearAnalyzer();
+        event("analyzer released on g" + tap.generation);
     }
 
     // ------------------------------------------------------------------ stream selection
@@ -1893,19 +2925,122 @@ final class CameraXPreviewSession {
      * binds.
      */
     static ResolutionSelector stillSelector(boolean wide) {
-        ResolutionFilter underBudgetFirst = (supportedSizes, rotationDegrees) -> {
-            List<Size> under = new ArrayList<>();
-            List<Size> over = new ArrayList<>();
-            for (Size size : supportedSizes) {
-                if ((long) size.getWidth() * (long) size.getHeight() < StillSizePolicy.DEFAULT_PIXEL_BUDGET) {
-                    under.add(size);
-                } else {
-                    over.add(size);
+        return stillSelector(wide, (supportedSizes, rotationDegrees) ->
+            toSizes(StillStreamSelection.underBudgetFirst(toArrays(supportedSizes)))
+        );
+    }
+
+    /**
+     * The still stream of one generation: the selector above, with the order of preference taken
+     * from {@link StillStreamSelection} for the session's requirement as it is now. Without a
+     * requirement that is the order above. What the camera offered is kept by the filter, where the
+     * generation reads it, so that a later capture can tell whether a rebind would give it more.
+     */
+    private ResolutionSelector stillSelectorFor(Bound g, boolean wide, int rectangleWidth, int rectangleHeight) {
+        g.required = stillRequirement.boxes();
+        g.requiredLong = stillRequirement.getLongEdge();
+        g.requiredShort = stillRequirement.getShortEdge();
+        if (g.stillFilter != null) {
+            // An earlier attempt to bind this generation: its use case is not used again.
+            g.stillFilter.detach();
+        }
+        g.stillFilter = new StillStreamFilter(hooks, rectangleWidth, rectangleHeight, g.required);
+        return stillSelector(wide, g.stillFilter);
+    }
+
+    /** @return the filter of the current generation's still stream; null when there is none. For tests. */
+    StillStreamFilter currentStillFilter() {
+        Bound g = current;
+        return g != null ? g.stillFilter : null;
+    }
+
+    /**
+     * The order of preference among the still sizes of one generation.
+     *
+     * <p>CameraX keeps the configuration of a use case reachable after the use case has been
+     * unbound - seen in a heap dump: from the requests and pending continuations of its camera
+     * layer, and from the last use-case set of its camera - and a resolution filter is part of that
+     * configuration. So this one holds nothing that leads back to the session: the numbers it
+     * orders by, what the camera offered, and the session's seams only until its generation ends
+     * ({@link #detach}). Written as a lambda that captured the session and the generation, it kept
+     * ended sessions, and everything they referred to, in memory.
+     */
+    static final class StillStreamFilter implements ResolutionFilter {
+
+        private final int rectangleWidth;
+        private final int rectangleHeight;
+        /** The requests to serve, {@code {longEdge, shortEdge}} each: a copy of numbers, empty when none. */
+        private final int[][] required;
+        private volatile Hooks hooks;
+        private volatile List<int[]> sizes;
+        private volatile int rotationDegrees;
+
+        StillStreamFilter(Hooks hooks, int rectangleWidth, int rectangleHeight, int[][] required) {
+            this.hooks = hooks;
+            this.rectangleWidth = rectangleWidth;
+            this.rectangleHeight = rectangleHeight;
+            this.required = required;
+        }
+
+        @NonNull
+        @Override
+        public List<Size> filter(@NonNull List<Size> supportedSizes, int rotationDegrees) {
+            List<int[]> offered = toArrays(supportedSizes);
+            Hooks seams = hooks;
+            List<int[]> onOffer = seams != null ? seams.stillSizesOnOffer(offered) : offered;
+            if (onOffer == null || onOffer.isEmpty()) {
+                onOffer = offered;
+            }
+            this.sizes = onOffer;
+            this.rotationDegrees = rotationDegrees;
+            List<int[]> ordered = StillStreamSelection.order(onOffer, rotationDegrees, rectangleWidth, rectangleHeight, required);
+            if (required.length == 0 && seams != null) {
+                List<int[]> reordered = seams.defaultStillOrder(ordered);
+                if (reordered != null && !reordered.isEmpty()) {
+                    ordered = reordered;
                 }
             }
-            under.addAll(over);
-            return under;
-        };
+            return toSizes(ordered);
+        }
+
+        /** @return the still sizes on offer at the last bind, {@code {width, height}} each; null before one */
+        List<int[]> sizesOnOffer() {
+            return sizes;
+        }
+
+        /** @return the rotation of the frames of {@link #sizesOnOffer} */
+        int rotationOfTheSizes() {
+            return rotationDegrees;
+        }
+
+        /** The generation has ended: from now on this holds numbers only. */
+        void detach() {
+            hooks = null;
+        }
+
+        /** @return true when {@link #detach} has been called */
+        boolean isDetached() {
+            return hooks == null;
+        }
+    }
+
+    private static List<int[]> toArrays(List<Size> sizes) {
+        List<int[]> arrays = new ArrayList<>(sizes.size());
+        for (Size size : sizes) {
+            arrays.add(new int[] { size.getWidth(), size.getHeight() });
+        }
+        return arrays;
+    }
+
+    private static List<Size> toSizes(List<int[]> arrays) {
+        List<Size> sizes = new ArrayList<>(arrays.size());
+        for (int[] size : arrays) {
+            sizes.add(new Size(size[0], size[1]));
+        }
+        return sizes;
+    }
+
+    private static ResolutionSelector stillSelector(boolean wide, ResolutionFilter order) {
         return new ResolutionSelector.Builder()
             .setAspectRatioStrategy(aspectStrategy(wide))
             .setResolutionStrategy(
@@ -1914,7 +3049,7 @@ final class CameraXPreviewSession {
                     ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
                 )
             )
-            .setResolutionFilter(underBudgetFirst)
+            .setResolutionFilter(order)
             .build();
     }
 
@@ -1949,9 +3084,13 @@ final class CameraXPreviewSession {
             "-family/camerax-size" +
             " stillSelector=" +
             (wide ? "1920x1080" : "1600x1200") +
-            "/closest-lower-then-higher/under-" +
-            StillSizePolicy.DEFAULT_PIXEL_BUDGET +
-            "-first analysisSelector=" +
+            "/closest-lower-then-higher/" +
+            (g.required.length > 0
+                ? "smallest-serving-" + StillSizePolicy.StickyRequirement.describe(g.required)
+                : "under-" + StillSizePolicy.DEFAULT_PIXEL_BUDGET) +
+            "-first stillSizesOnOffer=" +
+            describeSizes(g.stillFilter != null ? g.stillFilter.sizesOnOffer() : null) +
+            " analysisSelector=" +
             (g.analysis != null ? (wide ? "1280x720" : "1280x960") + "/closest-lower-then-higher" : "none") +
             " sourceJpegQuality=" +
             SOURCE_JPEG_QUALITY
@@ -1969,9 +3108,28 @@ final class CameraXPreviewSession {
         snapshot.ready = isPreviewReady();
         snapshot.failed = evidence.isFailed();
         snapshot.containerChildren = container != null ? container.getChildCount() : 0;
+        snapshot.stillRequirementLong = stillRequirement.getLongEdge();
+        snapshot.stillRequirementShort = stillRequirement.getShortEdge();
+        snapshot.stillRequirement = StillSizePolicy.StickyRequirement.describe(stillRequirement.boxes());
+        snapshot.captureParked = parkedCapture != null;
+        snapshot.sampleInFlight = sampleGate.isInFlight();
+        snapshot.viewPicturesOwned = viewPictures.owned();
+        snapshot.mostViewPicturesOwned = viewPictures.mostOwnedAtOnce();
+        snapshot.viewPicturesEver = viewPictures.everOwned();
         Bound g = current;
         if (g == null) {
             return snapshot;
+        }
+        snapshot.boundRequirementLong = g.requiredLong;
+        snapshot.boundRequirementShort = g.requiredShort;
+        snapshot.boundRequirement = StillSizePolicy.StickyRequirement.describe(g.required);
+        List<int[]> onOffer = g.stillFilter != null ? g.stillFilter.sizesOnOffer() : null;
+        if (onOffer != null) {
+            snapshot.stillSizesOnOffer = new ArrayList<>(onOffer);
+        }
+        if (g.tap != null) {
+            snapshot.analyzerInstalled = g.tap.tracker.isAnalyzerInstalled();
+            snapshot.analysisFrameSeen = g.tap.tracker.hasSeenFrame();
         }
         snapshot.reason = g.id.reason;
         snapshot.configuration = g.configuration;
@@ -2026,7 +3184,7 @@ final class CameraXPreviewSession {
         ignoredOptionsLogged = true;
         Log.w(
             TAG,
-            "start options without effect in this build (migration stage 2):" +
+            "start options without effect in this build (migration stage 3a):" +
                 (enableZoom ? " enableZoom" : "") +
                 (enableOpacity ? " enableOpacity" : "")
         );
@@ -2056,6 +3214,20 @@ final class CameraXPreviewSession {
 
     private static String lensName(boolean frontLens) {
         return frontLens ? "front" : "rear";
+    }
+
+    private static String describeSizes(List<int[]> sizes) {
+        if (sizes == null) {
+            return "unknown";
+        }
+        StringBuilder builder = new StringBuilder("[");
+        for (int[] size : sizes) {
+            if (builder.length() > 1) {
+                builder.append(' ');
+            }
+            builder.append(size[0]).append('x').append(size[1]);
+        }
+        return builder.append(']').toString();
     }
 
     private static String flat(Rect rect) {

@@ -45,8 +45,9 @@ final class StillSizePolicy {
         final int sampleSize;
         /**
          * True when a request asked for more pixels than the crop holds, so the crop itself was
-         * returned. While the on-demand still-stream upgrade does not exist (stage 2 of the
-         * migration) this is the "capped" case that is logged.
+         * returned. The session answers such a request by binding a larger still stream first, when
+         * the camera has one; what is still limited after that is what the camera cannot supply,
+         * and is logged with the actual dimensions.
          */
         final boolean limitedByCrop;
 
@@ -136,8 +137,7 @@ final class StillSizePolicy {
      * stream: the largest rectangle with the crop's aspect that fits inside the request. Returned as
      * {@code {longEdge, shortEdge}}; null when there is no request.
      *
-     * <p>This is what the on-demand still-stream upgrade of stage 3 selects a stream for. In stage 2
-     * it only decides whether a request is reported as capped.
+     * <p>A crop at least this large serves the request in full; see {@link #isCovered}.
      */
     static int[] requiredCrop(int cropWidth, int cropHeight, int requestedWidth, int requestedHeight) {
         if (!hasRequest(requestedWidth, requestedHeight)) {
@@ -166,42 +166,136 @@ final class StillSizePolicy {
     }
 
     /**
-     * The largest explicit request a session has seen, as {@code {longEdge, shortEdge}} of the crop
-     * it needs. It only grows: a smaller later request does not lower it, because the session never
-     * downgrades its still stream.
+     * The request as a box that does not care which way round it was given:
+     * {@code {longEdge, shortEdge}}; null when there is no request.
+     */
+    static int[] requestBox(int requestedWidth, int requestedHeight) {
+        if (!hasRequest(requestedWidth, requestedHeight)) {
+            return null;
+        }
+        return new int[] { Math.max(requestedWidth, requestedHeight), Math.min(requestedWidth, requestedHeight) };
+    }
+
+    /**
+     * The explicit requests a session has seen that its still stream could not serve, each as a box
+     * of {@code {longEdge, shortEdge}} ({@link #requestBox}). The still stream of every later bind
+     * is chosen for all of them ({@link StillStreamSelection}).
+     *
+     * <p>What is kept is the boxes themselves, not one box around them. Two requests of different
+     * shapes do not add up to a request for the longer edge of the one and the shorter edge of the
+     * other - nobody asked for that, and a stream chosen for it can be far larger than either
+     * request can use. How much of a box a picture can fill depends on the picture's shape, so the
+     * boxes are fitted to the preview rectangle anew at every bind.
+     *
+     * <p>The set stays small. A box that lies inside another one adds nothing - whatever serves the
+     * larger serves the smaller - and is not kept; so a repeat, or a smaller request, changes
+     * nothing. At most {@link #MAX_BOXES} boxes are kept: beyond that the two neighbours whose
+     * common box is the smallest are replaced by it, which keeps every promise made and may ask for
+     * more than was asked for. That is the one case in which this class does what its first version
+     * always did.
+     *
+     * <p>It only grows, and it ends with the session.
      */
     static final class StickyRequirement {
 
-        private int longEdge;
-        private int shortEdge;
+        /** More different shapes than this are not told apart. */
+        static final int MAX_BOXES = 4;
 
-        /** @return true when {@code required} raised the requirement */
+        private static final int[][] NONE = new int[0][];
+
+        /** No box inside another; longest long edge first, and so shortest short edge first. */
+        private final java.util.ArrayList<int[]> boxes = new java.util.ArrayList<>();
+
+        /** @return true when {@code required} changed the requirement: it lay inside no box kept so far */
         synchronized boolean raise(int[] required) {
-            if (required == null) {
+            if (required == null || required[0] < 1 || required[1] < 1 || contains(boxes(), required)) {
                 return false;
             }
-            boolean raised = false;
-            if (required[0] > longEdge) {
-                longEdge = required[0];
-                raised = true;
+            int[] added = { Math.max(required[0], required[1]), Math.min(required[0], required[1]) };
+            for (int index = boxes.size() - 1; index >= 0; index--) {
+                int[] kept = boxes.get(index);
+                if (kept[0] <= added[0] && kept[1] <= added[1]) {
+                    boxes.remove(index);
+                }
             }
-            if (required[1] > shortEdge) {
-                shortEdge = required[1];
-                raised = true;
+            int at = 0;
+            while (at < boxes.size() && boxes.get(at)[0] > added[0]) {
+                at++;
             }
-            return raised;
+            boxes.add(at, added);
+            while (boxes.size() > MAX_BOXES) {
+                mergeTheClosestNeighbours();
+            }
+            return true;
+        }
+
+        private void mergeTheClosestNeighbours() {
+            int best = 0;
+            long least = Long.MAX_VALUE;
+            for (int index = 0; index + 1 < boxes.size(); index++) {
+                // Neighbours in this order: the first has the longer long edge, the second the longer short edge.
+                long pixels = (long) boxes.get(index)[0] * (long) boxes.get(index + 1)[1];
+                if (pixels < least) {
+                    least = pixels;
+                    best = index;
+                }
+            }
+            int[] common = { boxes.get(best)[0], boxes.get(best + 1)[1] };
+            boxes.remove(best + 1);
+            boxes.set(best, common);
         }
 
         synchronized boolean isEmpty() {
-            return longEdge == 0 && shortEdge == 0;
+            return boxes.isEmpty();
         }
 
+        /** @return a copy of the boxes, longest long edge first; empty when there is no requirement */
+        synchronized int[][] boxes() {
+            if (boxes.isEmpty()) {
+                return NONE;
+            }
+            int[][] copy = new int[boxes.size()][];
+            for (int index = 0; index < copy.length; index++) {
+                copy[index] = boxes.get(index).clone();
+            }
+            return copy;
+        }
+
+        /** @return the longest long edge among the boxes, 0 when there is none. For display. */
         synchronized int getLongEdge() {
-            return longEdge;
+            return boxes.isEmpty() ? 0 : boxes.get(0)[0];
         }
 
+        /** @return the longest short edge among the boxes, 0 when there is none. For display. */
         synchronized int getShortEdge() {
-            return shortEdge;
+            return boxes.isEmpty() ? 0 : boxes.get(boxes.size() - 1)[1];
+        }
+
+        /** @return true when {@code box} lies inside one of {@code boxes}: what serves that one serves it */
+        static boolean contains(int[][] boxes, int[] box) {
+            if (boxes == null || box == null) {
+                return false;
+            }
+            int longEdge = Math.max(box[0], box[1]);
+            int shortEdge = Math.min(box[0], box[1]);
+            for (int[] kept : boxes) {
+                if (kept[0] >= longEdge && kept[1] >= shortEdge) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /** @return the boxes as text, {@code 3000x1350+2100x2100}; {@code 0x0} when there is none */
+        static String describe(int[][] boxes) {
+            if (boxes == null || boxes.length == 0) {
+                return "0x0";
+            }
+            StringBuilder text = new StringBuilder();
+            for (int[] box : boxes) {
+                text.append(text.length() > 0 ? "+" : "").append(box[0]).append('x').append(box[1]);
+            }
+            return text.toString();
         }
     }
 

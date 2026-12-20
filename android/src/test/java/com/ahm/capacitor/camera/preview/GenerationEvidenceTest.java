@@ -424,6 +424,67 @@ public class GenerationEvidenceTest {
         assertTrue(evidence.isReady());
     }
 
+    /**
+     * The two generations a session begins by itself for a capture or for samples - a larger still
+     * stream, and the reduced set after an analysis stream that delivered nothing - are replacements
+     * like a view-port rebind: readiness is withdrawn, nobody's start or flip is settled or lost,
+     * and when nobody waits the generation gets the bounded wait whose expiry marks it failed. That
+     * wait is what bounds a capture that is parked on such a generation.
+     */
+    @Test
+    public void aGenerationForALargerStillStreamOrAnotherSampleSourceIsAReplacementWithABoundedWait() {
+        for (Reason reason : new Reason[] { Reason.STILL_STREAM, Reason.SAMPLE_SOURCE }) {
+            setUp();
+            Token ready = readySession();
+
+            Generation rebound = bind(reason);
+
+            assertTrue(reason + " is a replacement the caller did not cause", reason.isInternalReplacement());
+            assertEquals(reason.toString(), Operation.NONE, rebound.transferred);
+            assertFalse(reason + ": no start is rejected for it", rebound.staleStartConsumed);
+            assertEquals(reason.toString(), clock.now + GenerationEvidence.PREVIEW_READY_TIMEOUT_MS, rebound.recoveryExpiresAtMs);
+            assertFalse(reason + ": not ready until its own slot streams", evidence.isReady());
+            assertEquals(reason + ": a frame of the generation before changes nothing", Settlement.IGNORED, evidence.onStreaming(ready));
+            assertFalse(evidence.isReady());
+
+            // Its own first frame makes the session ready again and settles nobody's call.
+            Token token = firstSlot(rebound);
+            assertEquals(reason.toString(), Settlement.NONE, evidence.onStreaming(token));
+            assertTrue(evidence.isReady());
+            assertEquals(reason + ": the wait is disarmed", 0L, evidence.recoveryExpiresAtMs());
+        }
+    }
+
+    @Test
+    public void aLargerStillStreamThatNeverShowsAFrameFailsTheSessionWhenItsWaitRunsOut() {
+        readySession();
+        Generation rebound = bind(Reason.STILL_STREAM);
+        firstSlot(rebound);
+
+        clock.now = rebound.recoveryExpiresAtMs - 1;
+        assertFalse("not before the wait has run out", evidence.onRecoveryExpired(rebound.session));
+        clock.now = rebound.recoveryExpiresAtMs;
+        assertTrue(evidence.onRecoveryExpired(rebound.session));
+
+        assertTrue(evidence.isFailed());
+        assertFalse(evidence.isReady());
+        assertFalse("once", evidence.onRecoveryExpired(rebound.session));
+    }
+
+    @Test
+    public void aStartThatIsStillWaitingFollowsAGenerationBegunForALargerStillStream() {
+        // A capture is only admitted on a ready preview, so no start can be waiting when one asks
+        // for a larger still stream. Should a start be waiting all the same, it is not lost.
+        Token first = pendingStart();
+
+        Generation rebound = bind(Reason.STILL_STREAM);
+
+        assertEquals(Operation.START, rebound.transferred);
+        assertEquals(0L, rebound.recoveryExpiresAtMs);
+        assertEquals(Settlement.IGNORED, evidence.onStreaming(first));
+        assertEquals(Settlement.START, evidence.onStreaming(firstSlot(rebound)));
+    }
+
     // ------------------------------------------------------------------ GEN-U10: stale completion
 
     @Test

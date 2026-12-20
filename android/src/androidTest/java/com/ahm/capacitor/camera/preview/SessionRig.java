@@ -121,6 +121,21 @@ final class SessionRig implements AutoCloseable {
         public void onPictureTakenError(String message) {
             report("pictureError", message);
         }
+
+        @Override
+        public void onSampleTaken(String value) {
+            sampleReport("sample", value);
+        }
+
+        @Override
+        public void onSampleTakenError(String message) {
+            sampleReport("sampleError", message);
+        }
+    }
+
+    /** Chooses which of the still sizes a camera offers a bind may use. */
+    interface SizesOnOffer {
+        List<int[]> choose(List<int[]> offered);
     }
 
     final class Hooks extends CameraXPreviewSession.Hooks {
@@ -238,6 +253,48 @@ final class SessionRig implements AutoCloseable {
         File pictureDirectory(File cache) {
             return pictures();
         }
+
+        @Override
+        boolean withholdAnalysisFrame(long generation) {
+            analysisFramesOffered.incrementAndGet();
+            return withholdAnalysisFrames;
+        }
+
+        @Override
+        void beforeSampleEncode(long token) {
+            Runnable hook = atSampleEncode;
+            if (hook != null) {
+                hook.run();
+            }
+        }
+
+        @Override
+        void onSampleDelivered(CameraXPreviewSession.SampleStats stats) {
+            lastSampleStats = stats;
+            sampleStats.add(stats);
+        }
+
+        @Override
+        Boolean previewStreaming() {
+            return previewStreamingOverride;
+        }
+
+        @Override
+        List<int[]> stillSizesOnOffer(List<int[]> offered) {
+            offeredAtBind.add(new ArrayList<>(offered));
+            SizesOnOffer chooser = stillSizes;
+            return chooser != null ? chooser.choose(offered) : offered;
+        }
+
+        @Override
+        List<int[]> defaultStillOrder(List<int[]> preferred) {
+            if (!smallestStillStreamByDefault) {
+                return preferred;
+            }
+            List<int[]> ascending = new ArrayList<>(preferred);
+            Collections.sort(ascending, (first, second) -> Long.compare((long) first[0] * first[1], (long) second[0] * second[1]));
+            return ascending;
+        }
     }
 
     /** How many captures the tests of this process have asked for so far, in any rig. */
@@ -254,6 +311,19 @@ final class SessionRig implements AutoCloseable {
     // What the session reported.
     final List<Report> reports = Collections.synchronizedList(new ArrayList<Report>());
     private final LinkedBlockingQueue<Report> queue = new LinkedBlockingQueue<>();
+    /** The outcomes of samples, apart from everything else: a sample and a capture can be in flight together. */
+    final List<Report> sampleReports = Collections.synchronizedList(new ArrayList<Report>());
+    private final LinkedBlockingQueue<Report> sampleQueue = new LinkedBlockingQueue<>();
+    /** How the detail of a sample begins when its picture was a JPEG and was not kept. */
+    static final String JPEG_NOT_KEPT = "a JPEG, not kept: ";
+    /**
+     * Off in a test that takes hundreds of samples: the outcome of each is kept, its picture is not.
+     * Before API 26 the pixels of a bitmap and these strings share the Java heap, which is 48 MB on
+     * the emulator images of API 24 and 25; 300 kept samples of about 50 000 characters filled it
+     * (measured in the first final run: sample 245 of 300 on API 25 and 213 of 300 on API 24 could
+     * not be encoded, an OutOfMemoryError inside the JPEG encoder's write).
+     */
+    volatile boolean keepSamplePictures = true;
     final List<Step> steps = Collections.synchronizedList(new ArrayList<Step>());
     final AtomicReference<Runnable> atStarted = new AtomicReference<>();
 
@@ -287,6 +357,21 @@ final class SessionRig implements AutoCloseable {
     volatile ImageTransform.OrientationHandling orientationQuirk;
     final AtomicInteger holdSurfaceRequests = new AtomicInteger();
     final AtomicInteger holdStreaming = new AtomicInteger();
+    /** While true, every frame of the analysis stream counts as one the camera never delivered. */
+    volatile boolean withholdAnalysisFrames;
+    /** How many frames the analysis stream has offered, withheld ones included. */
+    final AtomicInteger analysisFramesOffered = new AtomicInteger();
+    /** Run on the sample thread after a sample's picture was copied out of its source, before it is encoded. */
+    volatile Runnable atSampleEncode;
+    /** What the session is told when it asks whether the preview is streaming; null lets it ask the view. */
+    volatile Boolean previewStreamingOverride;
+    /** Restricts the still sizes a bind may choose from; null leaves them as the camera offers them. */
+    volatile SizesOnOffer stillSizes;
+    /**
+     * Makes a session without a still requirement bind the smallest still stream the camera offers:
+     * a stand-in for a camera whose default stream is small while larger ones exist.
+     */
+    volatile boolean smallestStillStreamByDefault;
 
     // What the seams saw.
     final List<BindLadder.Configuration> bindAttempts = Collections.synchronizedList(new ArrayList<BindLadder.Configuration>());
@@ -299,6 +384,12 @@ final class SessionRig implements AutoCloseable {
     final List<PreviewView.StreamState> initialStates = Collections.synchronizedList(new ArrayList<PreviewView.StreamState>());
     final List<LiveData<PreviewView.StreamState>> retiredSources = Collections.synchronizedList(
         new ArrayList<LiveData<PreviewView.StreamState>>()
+    );
+    /** What the camera offered as still sizes, one entry per bind attempt. */
+    final List<List<int[]>> offeredAtBind = Collections.synchronizedList(new ArrayList<List<int[]>>());
+    volatile CameraXPreviewSession.SampleStats lastSampleStats;
+    final List<CameraXPreviewSession.SampleStats> sampleStats = Collections.synchronizedList(
+        new ArrayList<CameraXPreviewSession.SampleStats>()
     );
     volatile PreviewView currentView;
     volatile byte[] lastSourceJpeg;
@@ -380,6 +471,16 @@ final class SessionRig implements AutoCloseable {
         return next(15_000L);
     }
 
+    void sample(final int quality) {
+        onMain(() -> session.takeSample(quality));
+    }
+
+    /** Takes a sample and waits for its outcome. */
+    Report sampleAndAwait(int quality) {
+        sample(quality);
+        return nextSample(6_000L);
+    }
+
     CameraXPreviewSession.Snapshot snapshot() {
         return callOnMain(() -> session.snapshot());
     }
@@ -441,6 +542,45 @@ final class SessionRig implements AutoCloseable {
         queue.add(report);
     }
 
+    private void sampleReport(String type, String detail) {
+        CameraXPreviewSession current = session;
+        String kept = detail;
+        if (!keepSamplePictures && "sample".equals(type) && detail != null) {
+            // "/9j/" is how the base64 of a JPEG's first three bytes reads.
+            kept = (detail.startsWith("/9j/") ? JPEG_NOT_KEPT : "not a JPEG, not kept: ") + detail.length() + " characters";
+        }
+        Report report = new Report(type, kept, SystemClock.uptimeMillis(), current != null && current.isPreviewReady());
+        sampleReports.add(report);
+        sampleQueue.add(report);
+    }
+
+    /** @return the next outcome of a sample; fails the test when none arrives in time */
+    Report nextSample(long timeoutMs) {
+        try {
+            Report report = sampleQueue.poll(timeoutMs, TimeUnit.MILLISECONDS);
+            if (report == null) {
+                fail("the session reported no sample outcome within " + timeoutMs + " ms\n" + timeline());
+            }
+            return report;
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(exception);
+        }
+    }
+
+    /** Asserts that no sample outcome is reported for {@code quietMs}. */
+    void expectNoSample(long quietMs) {
+        try {
+            Report report = sampleQueue.poll(quietMs, TimeUnit.MILLISECONDS);
+            if (report != null) {
+                fail("unexpected sample report " + report + "\n" + timeline());
+            }
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(exception);
+        }
+    }
+
     /** @return the next outcome the session reports; fails the test when none arrives in time */
     Report next(long timeoutMs) {
         try {
@@ -487,7 +627,8 @@ final class SessionRig implements AutoCloseable {
                 builder.append("  ").append(step).append('\n');
             }
         }
-        builder.append("reports: ").append(reports);
+        builder.append("reports: ").append(reports).append('\n');
+        builder.append("sample reports: ").append(sampleReports);
         return builder.toString();
     }
 
@@ -780,6 +921,65 @@ final class SessionRig implements AutoCloseable {
         return names;
     }
 
+    /**
+     * Follows the references of {@code root} - through the fields of this package's own classes,
+     * through arrays, collections and maps - and names everything it reaches that belongs to a
+     * session: a session, a generation, a set of seams, a rig, a view, an activity.
+     *
+     * @return the class names of what was reached, empty when {@code root} leads to none of them
+     */
+    static List<String> sessionObjectsReachableFrom(Object root) throws IllegalAccessException {
+        List<String> found = new ArrayList<>();
+        java.util.Set<Object> seen = Collections.newSetFromMap(new java.util.IdentityHashMap<Object, Boolean>());
+        java.util.ArrayDeque<Object> queue = new java.util.ArrayDeque<>();
+        queue.add(root);
+        while (!queue.isEmpty()) {
+            Object object = queue.poll();
+            if (!seen.add(object)) {
+                continue;
+            }
+            Class<?> type = object.getClass();
+            boolean ofASession =
+                object instanceof CameraXPreviewSession ||
+                object instanceof CameraXPreviewSession.Hooks ||
+                object instanceof SessionRig ||
+                object instanceof android.view.View ||
+                object instanceof android.app.Activity ||
+                type.getName().equals(CameraXPreviewSession.class.getName() + "$Bound");
+            if (ofASession && object != root) {
+                found.add(type.getName());
+                continue;
+            }
+            List<Object> next = new ArrayList<>();
+            if (type.isArray()) {
+                if (!type.getComponentType().isPrimitive()) {
+                    Collections.addAll(next, (Object[]) object);
+                }
+            } else if (object instanceof java.util.Collection) {
+                next.addAll((java.util.Collection<?>) object);
+            } else if (object instanceof java.util.Map) {
+                next.addAll(((java.util.Map<?, ?>) object).keySet());
+                next.addAll(((java.util.Map<?, ?>) object).values());
+            } else if (type.getName().startsWith("com.ahm.")) {
+                for (Class<?> owner = type; owner != null && owner != Object.class; owner = owner.getSuperclass()) {
+                    for (java.lang.reflect.Field field : owner.getDeclaredFields()) {
+                        if (java.lang.reflect.Modifier.isStatic(field.getModifiers()) || field.getType().isPrimitive()) {
+                            continue;
+                        }
+                        field.setAccessible(true);
+                        next.add(field.get(object));
+                    }
+                }
+            }
+            for (Object reference : next) {
+                if (reference != null) {
+                    queue.add(reference);
+                }
+            }
+        }
+        return found;
+    }
+
     /** @return a copy of what the current slot's view shows; null when it shows nothing yet */
     Bitmap previewBitmap() {
         return callOnMain(() -> currentView != null ? currentView.getBitmap() : null);
@@ -838,17 +1038,77 @@ final class SessionRig implements AutoCloseable {
     }
 
     private void shell(String command) {
+        shellOutput(command);
+    }
+
+    /** What {@link #countInDeviceLogSince} found. */
+    static final class LogCount {
+
+        /** Lines after the marker that contain one of the texts looked for; of the whole log when the marker is not in it. */
+        final int lines;
+        final boolean markerFound;
+
+        LogCount(int lines, boolean markerFound) {
+            this.lines = lines;
+            this.markerFound = markerFound;
+        }
+    }
+
+    /**
+     * Counts the lines of the device log, from the last line that contains {@code marker} on, that
+     * contain one of {@code texts}. The log is read line by line and never held as a whole: the log
+     * of a run of the whole package is some ten megabytes, twice that as a string, on a heap that is
+     * 48 MB on the emulator images of API 24 and 25 (reading it in one piece failed there).
+     */
+    LogCount countInDeviceLogSince(String marker, String... texts) {
+        try {
+            ParcelFileDescriptor output = instrumentation.getUiAutomation().executeShellCommand("logcat -d -v brief");
+            java.io.BufferedReader reader = new java.io.BufferedReader(
+                new java.io.InputStreamReader(new ParcelFileDescriptor.AutoCloseInputStream(output), "UTF-8")
+            );
+            int lines = 0;
+            boolean markerFound = false;
+            try {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    if (line.contains(marker)) {
+                        markerFound = true;
+                        lines = 0;
+                        continue;
+                    }
+                    for (String text : texts) {
+                        if (line.contains(text)) {
+                            lines++;
+                            break;
+                        }
+                    }
+                }
+            } finally {
+                reader.close();
+            }
+            return new LogCount(lines, markerFound);
+        } catch (IOException exception) {
+            throw new AssertionError(exception);
+        }
+    }
+
+    /** Runs a shell command with the rights of the instrumentation and returns what it printed. */
+    String shellOutput(String command) {
         try {
             ParcelFileDescriptor output = instrumentation.getUiAutomation().executeShellCommand(command);
             InputStream in = new ParcelFileDescriptor.AutoCloseInputStream(output);
+            java.io.ByteArrayOutputStream collected = new java.io.ByteArrayOutputStream();
             try {
-                byte[] buffer = new byte[1024];
-                while (in.read(buffer) >= 0) {
-                    // Drained so that the command has finished before the test goes on.
+                byte[] buffer = new byte[4096];
+                int read;
+                // Drained so that the command has finished before the test goes on.
+                while ((read = in.read(buffer)) >= 0) {
+                    collected.write(buffer, 0, read);
                 }
             } finally {
                 in.close();
             }
+            return collected.toString("UTF-8");
         } catch (IOException exception) {
             throw new AssertionError(exception);
         }

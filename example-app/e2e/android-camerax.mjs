@@ -1,10 +1,12 @@
 // Checks that only make sense for the CameraX backend of the Android plugin: the size, quality,
-// metadata and rotation contracts of still capture, readiness at the moment start() resolves, the
-// preview stream that was selected, and a burst with memory samples.
+// metadata and rotation contracts of still capture, what a sample is and how fast it comes, what a
+// capture that asks for more pixels than the still stream holds does, readiness at the moment
+// start() resolves, the preview stream that was selected, and a burst with memory samples.
 //
 //   adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 //   node e2e/android-camerax.mjs [--out <dir>] [--only size-default,burst] [--skip rotation]
-//                                [--port 9222] [--burst 30] [--label <text>] [--require-scene]
+//                                [--port 9222] [--burst 30] [--sample-seconds 60] [--label <text>]
+//                                [--require-scene]
 //
 // The device is chosen like plain adb does (ANDROID_SERIAL, or the only one connected).
 //
@@ -22,7 +24,9 @@
 //
 // The preview rectangle is cut out of a screenshot, the photo taken right after it is decoded by the
 // WebView and turned as its EXIF orientation says, and the places of the scene's marks in the two are
-// compared (lib/landmarks.mjs). The whole photo is compared; a rectangle that reaches beyond the
+// compared (lib/landmarks.mjs). A sample is compared in the same way - it has no EXIF, and it is
+// never mirrored, so a front camera's sample is compared after mirroring it, like that camera's
+// EXIF-preserving photo. The whole photo is compared; a rectangle that reaches beyond the
 // preview on screen fails unless it is a recorded exception (lib/framing.mjs), in which case the
 // whole-photo difference is reported as a named change and the visible part is checked separately.
 // Each pair is kept: <case>-<name>-preview.png, <case>-<name>.jpg and <case>-<name>-landmarks.json
@@ -43,6 +47,7 @@ import { compareMarks, compareWithControls, findMarks, marksInPart, mirrored, or
 import { boundingBox, colorVariety, cropImage, decodePng, encodePng, isColor, isNotColor } from './lib/png.mjs';
 import { createReport } from './lib/report.mjs';
 import { rememberRotation, restoreOnSignals } from './lib/rotation.mjs';
+import { expectedForOversizeRequest, parseSizes } from './lib/still-streams.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const argv = process.argv.slice(2);
@@ -58,6 +63,7 @@ const port = Number(option('port', '9222'));
 const only = list('only');
 const skip = list('skip');
 const burstLength = Number(option('burst', '30'));
+const sampleSeconds = Number(option('sample-seconds', '60'));
 const label = option('label', '');
 const requireScene = argv.includes('--require-scene');
 const { sleep } = device;
@@ -65,10 +71,12 @@ const { sleep } = device;
 const MAGENTA = [255, 0, 255];
 const MAGENTA_CSS = 'rgb(255, 0, 255)';
 const LOG_TAG = 'CameraXPreviewSession';
-const BACKEND_MARKER = 'backend=camerax stage=2';
+const BACKEND_MARKER = 'backend=camerax stage=3a';
 /** The ceiling of a capture without usable size arguments: strictly fewer pixels than this. */
 const DEFAULT_PIXEL_BUDGET = 2048 * 1024;
 const QUALITY_MESSAGE = 'quality must be between 0 and 100';
+/** A sample that has to start the analysis stream resolves within this (design revision 3, E.2). */
+const COLD_SAMPLE_GATE_MS = 500;
 /**
  * How far the place of a mark in the photo may be from its place in the preview, as a fraction of
  * the picture's width (horizontally) and height (vertically).
@@ -227,8 +235,8 @@ async function decodeJpeg(bytes) {
  *
  * @returns {Promise<boolean|null>} whether the photo matched; null when there was no scene to compare
  */
-async function landmarks(t, name, capture, { front = false, exifPreserving = true, id = `${name}/landmarks`, what = name, shot = lastShot, origin = { x: 0, y: 0 } } = {}) {
-  const title = `${what}: the scene's marks are at the same places in the preview on screen and in the whole photo as displayed, within ${LANDMARK_TOLERANCE * 100} % of its width and height; the same photo mirrored, upside down, shifted by 5 % or enlarged by 8 % is rejected`;
+async function landmarks(t, name, capture, { front = false, exifPreserving = true, id = `${name}/landmarks`, what = name, shot = lastShot, origin = { x: 0, y: 0 }, picture = 'photo' } = {}) {
+  const title = `${what}: the scene's marks are at the same places in the preview on screen and in the whole ${picture} as displayed, within ${LANDMARK_TOLERANCE * 100} % of its width and height; the same ${picture} mirrored, upside down, shifted by 5 % or enlarged by 8 % is rejected`;
   if (!shot?.box || !capture?.bytes || capture.image?.format !== 'jpeg') {
     t.check({ id, title, pass: false, actual: { reason: 'no preview rectangle or no JPEG to compare', outcome: capture?.record?.outcome, error: capture?.record?.error } });
     return false;
@@ -278,7 +286,14 @@ async function landmarks(t, name, capture, { front = false, exifPreserving = tru
   const wholePass = whole.pass && whole.controlsRejected && decodedAsInspected;
   const displaced = whole.unmatched.filter((entry) => entry.in === 'preview' && entry.nearestInPicture).map((entry) => entry.nearestInPicture.distance);
   const summary = {
-    relation: mirrorOfPreview ? 'the photo mirrored (front camera, EXIF-preserving: the preview is a mirror image, the photo is not)' : 'the photo as displayed',
+    relation:
+      picture === 'sample'
+        ? mirrorOfPreview
+          ? 'the sample mirrored (front camera: the preview is a mirror image, a sample is not)'
+          : 'the sample as it is'
+        : mirrorOfPreview
+          ? 'the photo mirrored (front camera, EXIF-preserving: the preview is a mirror image, the photo is not)'
+          : 'the photo as displayed',
     marksCompared: whole.compared,
     worstDistance: whole.worst,
     meanDistance: whole.mean,
@@ -299,7 +314,7 @@ async function landmarks(t, name, capture, { front = false, exifPreserving = tru
     framing: { kind: framing.kind, rectangleLaidOut: laidOut && [laidOut.width, laidOut.height], rectangleBeyondThePreviewPx: overflow, exception: framing.exception?.id ?? null, reason: framing.reason ?? null },
     wholePhoto: whole,
   };
-  const measurement = { case: t.id, name, framing: framing.kind === 'known-exception' ? framing.exception.id : framing.kind, wholePhotoMatches: wholePass, compared: whole.compared, worst: whole.worst, mean: whole.mean, preview: summary.preview, photo: summary.photoAsDisplayed, orientation: summary.orientation, mirroredForComparison: mirrorOfPreview, rectangleBeyondThePreviewPx: overflow };
+  const measurement = { case: t.id, name, picture, framing: framing.kind === 'known-exception' ? framing.exception.id : framing.kind, wholePhotoMatches: wholePass, compared: whole.compared, worst: whole.worst, mean: whole.mean, preview: summary.preview, photo: summary.photoAsDisplayed, orientation: summary.orientation, mirroredForComparison: mirrorOfPreview, rectangleBeyondThePreviewPx: overflow };
   let pass;
 
   if (framing.kind === 'whole') {
@@ -430,6 +445,13 @@ const rect = (text) => {
 };
 const boundLine = () => fields(lastLine(/ bound g=/));
 const captureLine = () => fields(lastLine(/ capture \d+ g=/));
+const sampleLine = () => lastLine(/ sample \d+ g=/);
+/** The times the backend logged for a sample: admission to frame, copy, encode, admission to delivery. */
+function sampleTimes(line) {
+  const match = /ms\[frame=(-?\d+) copy=(\d+) encode=(\d+) total=(\d+)\]/.exec(line ?? '');
+  return match ? { frame: Number(match[1]), copy: Number(match[2]), encode: Number(match[3]), total: Number(match[4]) } : null;
+}
+const countLines = (pattern) => backendLog().filter((line) => pattern.test(line)).length;
 const within = (actual, wanted, fraction) => actual !== null && Math.abs(actual - wanted) <= wanted * fraction;
 const aspectOf = (image) => (image?.displayWidth ? image.displayWidth / image.displayHeight : null);
 
@@ -465,7 +487,10 @@ function context(id) {
     note: (text) => report.note(`${id}: ${text}`),
     /** One plugin call; an image result is read from its bytes on the host and kept as a file. */
     async call(name, method, args) {
-      const record = await harness.call(method, args);
+      return this.adopt(name, await harness.call(method, args));
+    },
+    /** The same for a call record that was obtained another way. */
+    async adopt(name, record) {
       let image = null;
       let bytes = null;
       if (record.image) {
@@ -585,7 +610,7 @@ defineCase('size-default', 'A capture without size arguments (SIZE-E01)', async 
   t.note(`bound stream and encoded size next to the recorded Camera1 size: ${JSON.stringify(table)}`);
 });
 
-defineCase('size-arguments', 'capture() width and height (SIZE-E02 to SIZE-E06)', async (t) => {
+defineCase('size-arguments', 'capture() width and height (SIZE-E02 to SIZE-E05)', async (t) => {
   await t.start({ position: 'rear', toBack: false, disableExifHeaderStripping: false });
   const box = await measurePreview('size-arguments-rect');
   const wanted = box.width / box.height;
@@ -639,14 +664,8 @@ defineCase('size-arguments', 'capture() width and height (SIZE-E02 to SIZE-E06)'
     actual: { landscape: dims(landscape), portrait: dims(portrait) },
   });
 
-  const oversize = (await t.call('oversize', 'capture', { width: 8000, height: 6000 })).image;
-  const capped = lastLine(/capped at that size/);
-  t.check({
-    id: 'oversize-capped',
-    title: 'A request larger than the stream’s visible part is capped there and the cap is logged (SIZE-E06, stage 2 form — a temporary limitation)',
-    pass: !!oversize && dims(oversize) === dims(plain) && capped !== null && /8000x6000/.test(capped),
-    actual: { encoded: dims(oversize), default: dims(plain), log: capped?.replace(/^.*capture \d+: /, '') ?? null },
-  });
+  // A request for more than the still stream holds can change the stream for the rest of the
+  // session; it has a case of its own, large-request (SIZE-E06).
 
   const negative = (await t.call('negative', 'capture', { width: -1, height: -1 })).image;
   const zero = (await t.call('zero', 'capture', { width: 0, height: 0 })).image;
@@ -655,6 +674,194 @@ defineCase('size-arguments', 'capture() width and height (SIZE-E02 to SIZE-E06)'
     title: 'Zero and negative dimensions behave exactly as no dimension',
     pass: !!plain && dims(negative) === dims(plain) && dims(zero) === dims(plain),
     actual: { negative: dims(negative), zero: dims(zero), none: dims(plain) },
+  });
+  await t.stop();
+});
+
+defineCase('large-request', 'A capture that asks for more pixels than the still stream holds (SIZE-E06, D11b)', async (t) => {
+  const REQUEST = { width: 8000, height: 6000 };
+  const dims = (image) => (image ? `${image.encodedWidth}x${image.encodedHeight}` : null);
+  const pixelsOf = (image) => (image ? image.encodedWidth * image.encodedHeight : null);
+  const rebindLines = () => countLines(/ generation g\d+ STILL_STREAM /);
+  const generationLines = () => countLines(/ generation g\d+ /);
+  const table = [];
+  let rebound = null;
+  for (const [name, rectangle] of [
+    ['full', {}],
+    ['square', { x: 40, y: 120, width: 200, height: 200 }],
+    // A little less elongated than 16:9: a 16:9 stream loses its sides to it, a 4:3 stream of the
+    // same width does not, so a camera that has both can give this rectangle more than its default.
+    ['nearly-16-9', { x: 8, y: 120, width: 344, height: 200 }],
+    // Upright and exactly 3:4: on an upright display a 4:3 stream shows all of itself in it. On a
+    // camera with a 4:3 size above the default ceiling the large picture is then above the
+    // ceiling too, and the capture without dimensions that follows has to be scaled down under it.
+    ['three-by-four', { x: 40, y: 120, width: 180, height: 240 }],
+  ]) {
+    await t.start({ position: 'rear', toBack: false, disableExifHeaderStripping: false, ...rectangle });
+    const box = await measurePreview(`large-request-${name}-rect`);
+    const before = boundLine();
+    const wanted = box ? box.width / box.height : null;
+    const plain = await t.call(`${name}-default-before`, 'capture', {});
+    // What the rule says has to happen on this camera, worked out on the host from what the
+    // session logged when it bound.
+    const expected = expectedForOversizeRequest({
+      sizes: parseSizes(before.stillSizesOnOffer),
+      rotationDegrees: Number(before.rotationDegrees),
+      rectangle: size(before.R),
+      bound: size(before.still),
+      boundCrop: rect(before.stillCrop),
+    });
+    const linesBefore = rebindLines();
+    const generationsBefore = generationLines();
+
+    // The first large request; isCameraStarted() is sampled while it is pending (logged, not judged).
+    const probe = await harness.callWithReadinessProbe('capture', REQUEST);
+    const first = await t.adopt(`${name}-large`, probe.record);
+    const firstLine = captureLine();
+    const after = boundLine();
+    const rebindsAfterFirst = rebindLines() - linesBefore;
+    const repeat = await t.call(`${name}-large-repeat`, 'capture', REQUEST);
+    const repeatLine = captureLine();
+    const rebindsAfterRepeat = rebindLines() - linesBefore;
+    const defaultAfter = await t.call(`${name}-default-after`, 'capture', {});
+    // Every generation the session began since the first large request, for whatever reason.
+    const generationsBegun = generationLines() - generationsBefore;
+
+    const crop = rect(after.stillCrop);
+    const turned = [90, 270].includes(Number(after.rotationDegrees));
+    const visible = crop && (turned ? `${crop.height}x${crop.width}` : `${crop.width}x${crop.height}`);
+    const longEdge = first.image ? Math.max(first.image.encodedWidth, first.image.encodedHeight) : null;
+    const shortEdge = first.image ? Math.min(first.image.encodedWidth, first.image.encodedHeight) : null;
+    const row = {
+      name,
+      rectangle: before.R,
+      sizesOnOffer: before.stillSizesOnOffer,
+      defaultStream: before.still,
+      defaultCrop: before.stillCrop,
+      defaultPicture: dims(plain.image),
+      expected: expected.rebind ? `rebind to ${expected.to.width}x${expected.to.height} (counted on for ${expected.usable.width}x${expected.usable.height})` : 'no rebind: no size on offer can be counted on for more of this rectangle',
+      rebindsAfterFirst,
+      rebindsAfterRepeat,
+      generationsBegun,
+      streamAfter: after.still,
+      cropAfter: after.stillCrop,
+      generationBefore: before.g,
+      generationAfter: after.g,
+      largePicture: dims(first.image),
+      largePixels: pixelsOf(first.image),
+      repeatPicture: dims(repeat.image),
+      firstCallMs: first.record.durationMs,
+      repeatCallMs: repeat.record.durationMs,
+      waitedForStillStreamMs: Number(firstLine.waitedForStillStreamMs),
+      isCameraStartedWhilePending: probe.pendingSamples,
+      defaultPictureAfter: dims(defaultAfter.image),
+      defaultPixelsAfter: pixelsOf(defaultAfter.image),
+      largeIsAboveTheDefaultCeiling: pixelsOf(first.image) >= DEFAULT_PIXEL_BUDGET,
+      requirementAfter: firstLine.stillRequirement,
+    };
+    table.push(row);
+
+    t.check({
+      id: `${name}/rebinds`,
+      title: `${name}: capture({ width: 8000, height: 6000 }) binds another still stream exactly when a size on offer can be counted on for more of the rectangle than the bound one shows - then once, to that size - and the repeat never does`,
+      pass:
+        rebindsAfterFirst === (expected.rebind ? 1 : 0) &&
+        rebindsAfterRepeat === rebindsAfterFirst &&
+        generationsBegun === rebindsAfterFirst &&
+        (!expected.rebind || after.still === `${expected.to.width}x${expected.to.height}`) &&
+        firstLine.stillRequirement === '8000x6000',
+      actual: row,
+    });
+    t.check({
+      id: `${name}/picture`,
+      title: `${name}: the picture lies inside the box, has the rectangle's aspect within 2 %, is the whole visible part of the still stream that is bound afterwards - never enlarged - and has ${expected.rebind ? 'more pixels than' : 'the size of'} the default picture before; the repeat has the same size`,
+      pass:
+        first.record.outcome === 'resolved' &&
+        !!first.image &&
+        longEdge <= REQUEST.width &&
+        shortEdge <= REQUEST.height &&
+        wanted !== null &&
+        within(aspectOf(first.image), wanted, 0.02) &&
+        dims(first.image) === visible &&
+        dims(repeat.image) === dims(first.image) &&
+        (expected.rebind ? pixelsOf(first.image) > pixelsOf(plain.image) : dims(first.image) === dims(plain.image)),
+      actual: first.record.error ?? { picture: dims(first.image), visiblePartOfTheBoundStream: visible, rectangle: box && [box.width, box.height], before: dims(plain.image), repeat: dims(repeat.image) },
+    });
+    if (expected.rebind) {
+      const log = backendLog();
+      const at = (pattern) => log.findLastIndex((line) => pattern.test(line));
+      const parked = at(new RegExp(`capture parked for g${after.g}\\b`));
+      const ready = at(new RegExp(`ready g${after.g}\\.`));
+      const resumed = at(new RegExp(`capture resumed on g${after.g}\\b`));
+      t.check({
+        id: `${name}/waited`,
+        title: `${name}: the call was held while the larger stream was bound and went ahead when that generation was ready - parked, ready, resumed, in this order - and the wait is logged with the capture; the repeat did not wait`,
+        pass: parked >= 0 && ready > parked && resumed > ready && Number(firstLine.waitedForStillStreamMs) >= 0 && Number(repeatLine.waitedForStillStreamMs) === -1 && firstLine.g === after.g,
+        actual: { order: { parked, ready, resumed }, waitedForStillStreamMs: firstLine.waitedForStillStreamMs, repeatWaited: repeatLine.waitedForStillStreamMs, firstCallMs: first.record.durationMs, isCameraStartedWhilePending: probe.pendingSamples },
+      });
+      rebound ??= { name, rectangle };
+    } else {
+      const refused = lastLine(/offers no still stream that would give more/);
+      const supplied = lastLine(/asks for more than this camera supplies/);
+      t.check({
+        id: `${name}/reported`,
+        title: `${name}: the backend logs that this camera has no still stream that would give more, without interrupting the preview, and reports the visible part and the picture size it returned instead`,
+        pass:
+          refused !== null &&
+          supplied !== null &&
+          /8000x6000/.test(supplied) &&
+          !!first.image &&
+          supplied.includes(`encoded ${first.image.encodedWidth}x${first.image.encodedHeight}`) &&
+          firstLine.limitedByCrop === 'true' &&
+          Number(firstLine.waitedForStillStreamMs) === -1 &&
+          generationsBegun === 0,
+        actual: { noRebind: refused?.replace(/^.*capture: /, '') ?? null, supplied: supplied?.replace(/^.*capture \d+: /, '') ?? null, limitedByCrop: firstLine.limitedByCrop, generationsBegun, isCameraStartedWhilePending: probe.pendingSamples },
+      });
+    }
+    t.check({
+      id: `${name}/default-afterwards`,
+      title: `${name}: a capture without both dimensions afterwards has fewer than ${DEFAULT_PIXEL_BUDGET} pixels and the rectangle's aspect, within 2 %`,
+      pass: defaultAfter.record.outcome === 'resolved' && pixelsOf(defaultAfter.image) < DEFAULT_PIXEL_BUDGET && wanted !== null && within(aspectOf(defaultAfter.image), wanted, 0.02),
+      actual: defaultAfter.record.error ?? { picture: dims(defaultAfter.image), pixels: pixelsOf(defaultAfter.image), before: dims(plain.image), largePicture: dims(first.image), largePixels: pixelsOf(first.image), scaledDown: dims(defaultAfter.image) !== visible },
+    });
+    await landmarks(t, `${name}-large`, first, {
+      exifPreserving: false,
+      id: `${name}/landmarks`,
+      what: `${name}: capture({ width: 8000, height: 6000 })`,
+      origin: { x: rectangle.x ?? 0, y: rectangle.y ?? 0 },
+    });
+    await t.stop();
+  }
+  measurements.largeRequest = table;
+  t.note(`large request per rectangle (reported; the checks above are judged): ${JSON.stringify(table)}`);
+
+  const stopTitle = 'stop() while a capture waits for the larger still stream: the capture rejects with "camera stopped before the capture completed", stop() resolves, and a new session captures';
+  if (!rebound) {
+    t.skip({
+      id: 'stop-during-the-wait',
+      title: stopTitle,
+      reason: 'no still size on offer on this device can be counted on for more of any of the four rectangles than its default stream shows, so no capture waits for a larger stream here; the instrumented tests force that wait and end it by stop, pause and destruction (CameraXStillStreamUpgradeTest, upg04)',
+    });
+    return;
+  }
+  await t.start({ position: 'rear', toBack: false, disableExifHeaderStripping: false, ...rebound.rectangle });
+  // Both calls are issued in one turn of the page: the capture first, stop() right behind it.
+  const both = await page.evaluate(
+    `(async () => {
+      const harness = window.__cameraPreviewHarness;
+      const capture = harness.call('capture', ${JSON.stringify(REQUEST)});
+      const stop = await harness.call('stop');
+      return { capture: await capture, stop };
+    })()`,
+    { timeoutMs: 30_000 },
+  );
+  await t.start({ position: 'rear', ...FULL });
+  const next = await t.call('after-stop-during-the-wait', 'capture', {});
+  t.check({
+    id: 'stop-during-the-wait',
+    title: `${stopTitle} (rectangle ${rebound.name})`,
+    pass: both.capture.outcome === 'rejected' && both.capture.error === 'camera stopped before the capture completed' && both.stop.outcome === 'resolved' && next.record.outcome === 'resolved',
+    actual: { capture: both.capture.error ?? both.capture.outcome, stop: both.stop.error ?? both.stop.outcome, next: next.record.error ?? next.record.outcome },
   });
   await t.stop();
 });
@@ -680,6 +887,17 @@ defineCase('footer', 'The BOSS811 footer preset: paddingBottom 56 with the heigh
         actual: { rectangle: box && [box.width, box.height], footerPx, expectedFooterPx: 56 * density, displayed: [capture.image?.displayWidth, capture.image?.displayHeight], encoded: [capture.image?.encodedWidth, capture.image?.encodedHeight] },
       });
       await landmarks(t, name, capture, { front: position === 'front', exifPreserving });
+      // A sample does not depend on the EXIF mode: one per camera.
+      if (exifPreserving) {
+        const sample = await t.call(`${position}-sample`, 'captureSample', { quality: 85 });
+        t.check({
+          id: `${position}-sample/rectangle`,
+          title: `${position}: a sample of the footer preview has the rectangle's aspect, within 2 %, and no EXIF`,
+          pass: sample.record.outcome === 'resolved' && !!box && within(aspectOf(sample.image), box.width / box.height, 0.02) && sample.image?.hasExif === false,
+          actual: sample.record.error ?? { rectangle: box && [box.width, box.height], encoded: [sample.image?.encodedWidth, sample.image?.encodedHeight] },
+        });
+        await landmarks(t, `${position}-sample`, sample, { front: position === 'front', exifPreserving: true, picture: 'sample', what: `${position}, sample` });
+      }
       await t.stop();
 
       // Behind the page, as the application uses it: the same rectangle, seen through the page.
@@ -694,6 +912,10 @@ defineCase('footer', 'The BOSS811 footer preset: paddingBottom 56 with the heigh
         actual: { inFront: { R: inFront.R, preview: inFront.preview, still: inFront.still, stillCrop: inFront.stillCrop }, behind: { R: behind.R, preview: behind.preview, still: behind.still, stillCrop: behind.stillCrop } },
       });
       await landmarks(t, `${name}-behind-page`, captureBehind, { front: position === 'front', exifPreserving, what: `${name}, toBack: true` });
+      if (exifPreserving) {
+        const sampleBehind = await t.call(`${position}-sample-behind-page`, 'captureSample', { quality: 85 });
+        await landmarks(t, `${position}-sample-behind-page`, sampleBehind, { front: position === 'front', exifPreserving: true, picture: 'sample', what: `${position}, sample, toBack: true` });
+      }
       table.push({ name, rectangle: inFront.R, still: inFront.still, stillCrop: inFront.stillCrop, encoded: capture.image && `${capture.image.encodedWidth}x${capture.image.encodedHeight}` });
       await t.stop();
     }
@@ -753,6 +975,155 @@ defineCase('quality', 'capture() quality (Q-E01, Q-E03, D17)', async (t) => {
   t.check({
     id: 'out-of-range',
     title: `A quality outside 0–100 rejects with "${QUALITY_MESSAGE}", nothing is clamped, and the next capture works (D17)`,
+    pass: Object.values(answers).every((answer) => answer === QUALITY_MESSAGE) && after.record.outcome === 'resolved',
+    actual: { answers, next: after.record.outcome },
+  });
+  await t.stop();
+});
+
+defineCase('sample', 'captureSample(): one frame of the preview stream, cut to the rectangle and upright (D1, SMP-I06)', async (t) => {
+  const table = [];
+  for (const position of ['rear', 'front']) {
+    for (const storeToFile of [false, true]) {
+      const name = `${position}-${storeToFile ? 'store-to-file' : 'base64'}`;
+      await t.start({ position, toBack: false, storeToFile });
+      const box = await measurePreview(`sample-${name}-rect`);
+      const bound = boundLine();
+      // The first sample of the session: it has to start the analysis stream.
+      const sample = await t.call(name, 'captureSample', {});
+      const { record, image } = sample;
+      const line = sampleLine();
+      const logged = fields(line);
+      const crop = rect(logged.sourceCrop);
+      const turned = [90, 270].includes(Number(logged.rotationDegrees));
+      const visible = crop && (turned ? `${crop.height}x${crop.width}` : `${crop.width}x${crop.height}`);
+      const encoded = image && `${image.encodedWidth}x${image.encodedHeight}`;
+      t.check({
+        id: `${name}/kind`,
+        title: `${name}: the result is base64 data${storeToFile ? ' although storeToFile is true' : ''}, a JPEG without an EXIF block`,
+        pass: record.outcome === 'resolved' && image?.format === 'jpeg' && record.image?.classification.detected.kind === 'base64' && image.hasExif === false,
+        actual: record.error ?? { kind: record.image?.classification.detected.kind, format: image?.format, hasExif: image?.hasExif },
+      });
+      t.check({
+        id: `${name}/region`,
+        title: `${name}: the sample is the visible region of a frame of the analysis stream, turned upright - the region the session bound for the rectangle - and is not mirrored`,
+        pass: !!encoded && encoded === visible && encoded === logged.encoded && logged.sourceCrop === bound.analysisCrop && logged.source === 'analysis' && logged.mirroredBack === 'false',
+        actual: { encoded, visibleRegionTurned: visible, loggedCrop: logged.sourceCrop, boundCrop: bound.analysisCrop, frame: logged.frame, frameTurnedBy: logged.rotationDegrees, source: logged.source },
+      });
+      t.check({
+        id: `${name}/aspect`,
+        title: `${name}: the sample has the aspect of the preview rectangle measured on screen, within 2 %`,
+        pass: !!box && within(aspectOf(image), box.width / box.height, 0.02),
+        actual: { rectangle: box && [box.width, box.height], encoded },
+      });
+      await landmarks(t, name, sample, { front: position === 'front', exifPreserving: true, picture: 'sample' });
+
+      // Three more inside the window in which the stream stays active.
+      const warm = [];
+      for (let index = 0; index < 3; index++) {
+        await sleep(150);
+        const next = await harness.call('captureSample', {});
+        const nextLine = sampleLine();
+        warm.push({ outcome: next.outcome, callMs: next.durationMs, ...sampleTimes(nextLine), analyzerInstalledForIt: fields(nextLine).analyzerInstalledForIt });
+      }
+      // Longer than the idle window: the stream is released, and the next sample starts it again.
+      const releasesBefore = countLines(/ analyzer released on g/);
+      await sleep(3600);
+      const released = countLines(/ analyzer released on g/) - releasesBefore;
+      const again = await harness.call('captureSample', {});
+      const againLine = sampleLine();
+      table.push({
+        name,
+        analysis: bound.analysis,
+        crop: logged.sourceCrop,
+        frameTurnedBy: logged.rotationDegrees,
+        encoded,
+        bytes: sample.bytes?.length ?? null,
+        first: { outcome: record.outcome, callMs: record.durationMs, ...sampleTimes(line), analyzerInstalledForIt: logged.analyzerInstalledForIt },
+        insideTheWindow: warm,
+        releasedWhileIdle: released,
+        afterIdle: { outcome: again.outcome, callMs: again.durationMs, ...sampleTimes(againLine), analyzerInstalledForIt: fields(againLine).analyzerInstalledForIt },
+      });
+      await t.stop();
+    }
+  }
+  measurements.samples = table;
+  t.check({
+    id: 'stream-started-and-released',
+    title: 'The first sample of a session installs the analyzer, the samples that follow at once find it installed, it is released once after the stream has been idle, and the next sample installs it again',
+    pass: table.length === 4 && table.every((row) => row.first.analyzerInstalledForIt === 'true' && row.insideTheWindow.every((entry) => entry.outcome === 'resolved' && entry.analyzerInstalledForIt === 'false') && row.releasedWhileIdle === 1 && row.afterIdle.outcome === 'resolved' && row.afterIdle.analyzerInstalledForIt === 'true'),
+    actual: table.map((row) => ({ name: row.name, first: row.first.analyzerInstalledForIt, insideTheWindow: row.insideTheWindow.map((entry) => entry.analyzerInstalledForIt), releasedWhileIdle: row.releasedWhileIdle, afterIdle: row.afterIdle.analyzerInstalledForIt })),
+  });
+  // Two times are taken for each sample: what the backend logged from the admission of the call to
+  // the delivery of its result, and what the page saw, which adds the bridge, the transfer of the
+  // base64 text and the harness's own bookkeeping. The gate of the design (revision 3, E.2 and
+  // SMP-I06) is on the backend's time. The page's time is what the recorded Camera1 figures are, so
+  // it is reported next to them - and whenever it is above the gate that is said, not passed over.
+  const cold = table.flatMap((row) => [
+    { name: row.name, which: 'first of the session', backendMs: row.first.total, admissionToFrameMs: row.first.frame, pageMs: row.first.callMs, outcome: row.first.outcome },
+    { name: row.name, which: 'first after an idle release', backendMs: row.afterIdle.total, admissionToFrameMs: row.afterIdle.frame, pageMs: row.afterIdle.callMs, outcome: row.afterIdle.outcome },
+  ]);
+  const slowForThePage = cold.filter((entry) => entry.pageMs > COLD_SAMPLE_GATE_MS);
+  t.check({
+    id: 'cold-within-gate',
+    title: `A sample that has to start the analysis stream - the first of each session and the first after an idle release - is delivered by the backend within ${COLD_SAMPLE_GATE_MS} ms of its admission (SMP-I06)`,
+    pass: cold.length === 8 && cold.every((entry) => entry.outcome === 'resolved' && Number.isFinite(entry.backendMs) && entry.backendMs <= COLD_SAMPLE_GATE_MS),
+    actual: { cold, aboveTheGateAsThePageSawIt: slowForThePage.length },
+  });
+  measurements.coldSamples = { gateMs: COLD_SAMPLE_GATE_MS, cold, aboveTheGateAsThePageSawIt: slowForThePage };
+  t.note(
+    `cold samples as the page saw them: ${cold.map((entry) => entry.pageMs).join(', ')} ms; ${slowForThePage.length} of ${cold.length} above ${COLD_SAMPLE_GATE_MS} ms` +
+      (slowForThePage.length > 0 ? ` (${slowForThePage.map((entry) => `${entry.name}, ${entry.which}: ${entry.pageMs} ms, of which the backend ${entry.backendMs} ms`).join('; ')})` : '') +
+      '. Camera1 on the same emulator profiles, as the page saw it (design revision 3, P.2): first call after start() 109 ms on API 32 and 119 ms on API 36; a later call 65 ms and 55 ms. Emulator timings, indicative only.',
+  );
+  t.note(`sample timings (reported; only the checks above are judged): ${JSON.stringify(table)}`);
+});
+
+defineCase('sample-quality', 'captureSample() quality (Q-E02, D17)', async (t) => {
+  await t.start({ position: 'rear', ...FULL });
+  const shots = [];
+  for (const [shot, args] of [
+    ['20', { quality: 20 }],
+    ['100', { quality: 100 }],
+    ['20-again', { quality: 20 }],
+    ['omitted', {}],
+  ]) {
+    const { record, image, bytes } = await t.call(`q${shot}`, 'captureSample', args);
+    shots.push({ shot, outcome: record.outcome, dims: image && `${image.encodedWidth}x${image.encodedHeight}`, bytes: bytes?.length ?? null, table: bytes ? jpegDetails(bytes).luminanceTable : null, loggedQuality: fields(sampleLine()).quality });
+  }
+  const [low, high, lowAgain, omitted] = shots;
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  t.check({
+    id: 'sequence',
+    title: '20, 100, 20, omitted in one session — same dimensions, bytes(20) < bytes(omitted) < bytes(100), the quantisation table differs between 20 and 100 and is the same for both 20s; an omitted quality is 85',
+    pass:
+      shots.every((entry) => entry.outcome === 'resolved' && entry.dims && entry.dims === low.dims) &&
+      low.bytes < omitted.bytes &&
+      omitted.bytes < high.bytes &&
+      !!low.table &&
+      !same(low.table, high.table) &&
+      same(low.table, lowAgain.table) &&
+      !same(omitted.table, low.table) &&
+      !same(omitted.table, high.table) &&
+      same(shots.map((entry) => entry.loggedQuality), ['20', '100', '20', '85']),
+    actual: shots.map((entry) => ({ shot: entry.shot, dims: entry.dims, bytes: entry.bytes, firstCoefficients: entry.table?.slice(0, 4), loggedQuality: entry.loggedQuality })),
+  });
+  const zero = await t.call('q0', 'captureSample', { quality: 0 });
+  t.check({
+    id: 'zero',
+    title: 'quality 0 resolves a decodable JPEG',
+    pass: zero.record.outcome === 'resolved' && zero.image?.format === 'jpeg' && zero.image.encodedWidth > 0 && zero.bytes.length < low.bytes,
+    actual: zero.record.error ?? { dims: `${zero.image?.encodedWidth}x${zero.image?.encodedHeight}`, bytes: zero.bytes?.length },
+  });
+  const answers = {};
+  for (const quality of [101, -1, 1000]) {
+    const { record } = await t.call(`out-of-range-${quality}`, 'captureSample', { quality });
+    answers[quality] = record.outcome === 'rejected' ? record.error : record.outcome;
+  }
+  const after = await t.call('after-rejections', 'captureSample', { quality: 100 });
+  t.check({
+    id: 'out-of-range',
+    title: `A quality outside 0–100 rejects with "${QUALITY_MESSAGE}", nothing is clamped, and the next sample works (D17)`,
     pass: Object.values(answers).every((answer) => answer === QUALITY_MESSAGE) && after.record.outcome === 'resolved',
     actual: { answers, next: after.record.outcome },
   });
@@ -882,69 +1253,109 @@ defineCase('metadata', 'EXIF in both modes at several display rotations (META-E0
   });
 });
 
-defineCase('rotation', 'A fixed-size rectangle while the device is turned (GEO-E01, C13)', async (t) => {
+defineCase('rotation', 'A fixed-size rectangle while the device is turned: capture and sample (GEO-E01, C13)', async (t) => {
   const rectangles = [
     ['wide', { x: 40, y: 120, width: 300, height: 200 }],
     ['square', { x: 40, y: 120, width: 200, height: 200 }],
   ];
-  for (const [name, rectangle] of rectangles) {
-    await t.start({ position: 'rear', toBack: false, ...rectangle });
-    const rows = [];
-    try {
-      for (const [step, turn, degrees] of [
-        ['portrait', 0, 0],
-        ['landscape', 1, 90],
-        ['portrait-again', 0, 0],
-      ]) {
-        await rotateTo(turn);
-        // The rectangle as it is on screen after the turn - placed by the rule recorded for the
-        // old backend, which this stage keeps - is what the photo is compared with.
-        const box = await measurePreview(`rotation-${name}-${step}-rect`, frames[turn]);
-        const before = boundLine();
-        const capture = await t.call(`${name}-${step}`, 'capture', {});
-        const { record, image } = capture;
-        const logged = captureLine();
-        const sensor = Number(before.sensor);
-        const nominal = frameRotation(sensor, degrees, false);
-        const left = Number(logged.rotationDegrees);
-        const contract = orientationContract({ orientation: image?.orientation ?? null, left, nominal });
-        const marksMatchPreview = await landmarks(t, `${name}-${step}`, capture, { id: `${name}/${step}/landmarks`, what: `${name} rectangle, ${step}`, origin: { x: rectangle.x, y: rectangle.y } });
-        rows.push({
-          step,
-          rectangle: box && [box.width, box.height],
-          outcome: record.outcome,
-          error: record.error,
-          displayed: image && [image.displayWidth, image.displayHeight],
-          orientation: image?.orientation ?? null,
-          frameRotation: nominal,
-          rotationLeft: left,
-          tagIsCodeOfRotationLeft: contract.holds,
-          form: contract.form,
-          viewPortRotation: before.viewPortRotation,
-          generation: logged.g,
-          marksMatchPreview,
-        });
+  for (const position of ['rear', 'front']) {
+    for (const [shape, rectangle] of rectangles) {
+      // The rear camera's checks keep the names they have always had.
+      const name = position === 'rear' ? shape : `front-${shape}`;
+      const front = position === 'front';
+      await t.start({ position, toBack: false, ...rectangle });
+      const rows = [];
+      try {
+        for (const [step, turn, degrees] of [
+          ['portrait', 0, 0],
+          ['landscape', 1, 90],
+          ['portrait-again', 0, 0],
+        ]) {
+          await rotateTo(turn);
+          // The rectangle as it is on screen after the turn - placed by the rule recorded for the
+          // old backend, which this stage keeps - is what the photo and the sample are compared with.
+          const box = await measurePreview(`rotation-${name}-${step}-rect`, frames[turn]);
+          const before = boundLine();
+          const capture = await t.call(`${name}-${step}`, 'capture', {});
+          const { record, image } = capture;
+          const logged = captureLine();
+          const sensor = Number(before.sensor);
+          const nominal = frameRotation(sensor, degrees, front);
+          const left = Number(logged.rotationDegrees);
+          const contract = orientationContract({ orientation: image?.orientation ?? null, left, nominal });
+          const marksMatchPreview = await landmarks(t, `${name}-${step}`, capture, { front, id: `${name}/${step}/landmarks`, what: `${name} rectangle, ${step}`, origin: { x: rectangle.x, y: rectangle.y } });
+          // The sample of the same view, right after the photo.
+          const sample = await t.call(`${name}-${step}-sample`, 'captureSample', {});
+          const sampled = fields(sampleLine());
+          const sampleMatchesPreview = await landmarks(t, `${name}-${step}-sample`, sample, {
+            front,
+            exifPreserving: true,
+            picture: 'sample',
+            id: `${name}/${step}/sample-landmarks`,
+            what: `${name} rectangle, ${step}, sample`,
+            origin: { x: rectangle.x, y: rectangle.y },
+          });
+          rows.push({
+            step,
+            rectangle: box && [box.width, box.height],
+            outcome: record.outcome,
+            error: record.error,
+            displayed: image && [image.displayWidth, image.displayHeight],
+            orientation: image?.orientation ?? null,
+            frameRotation: nominal,
+            rotationLeft: left,
+            tagIsCodeOfRotationLeft: contract.holds,
+            form: contract.form,
+            viewPortRotation: before.viewPortRotation,
+            generation: logged.g,
+            marksMatchPreview,
+            sample: {
+              outcome: sample.record.outcome,
+              error: sample.record.error,
+              encoded: sample.image && [sample.image.encodedWidth, sample.image.encodedHeight],
+              hasExif: sample.image?.hasExif ?? null,
+              frameTurnedBy: Number(sampled.rotationDegrees),
+              generation: sampled.g,
+              marksMatchPreview: sampleMatchesPreview,
+            },
+          });
+        }
+      } finally {
+        await rotateTo(0);
       }
-    } finally {
-      await rotateTo(0);
+      t.check({
+        id: `${name}/aspect`,
+        title: `${name}: after each turn the capture has the aspect of the rectangle measured on screen, within 2 %`,
+        pass: rows.every((row) => row.outcome === 'resolved' && row.rectangle && within(row.displayed[0] / row.displayed[1], row.rectangle[0] / row.rectangle[1], 0.02)),
+        actual: rows,
+      });
+      t.check({
+        id: `${name}/orientation-follows-display`,
+        title: `${name}: after each turn the session is bound again for the new display rotation and the Orientation tag is the code of the rotation the delivered pixels then need — also when the rectangle kept its dimensions (C13)`,
+        pass:
+          rows.every((row) => row.tagIsCodeOfRotationLeft) &&
+          new Set(rows.map((row) => row.generation)).size === rows.length &&
+          rows[0].viewPortRotation !== rows[1].viewPortRotation &&
+          rows[0].viewPortRotation === rows[2].viewPortRotation,
+        actual: rows.map((row) => ({ step: row.step, orientation: row.orientation, frameRotation: row.frameRotation, rotationLeft: row.rotationLeft, form: row.form, viewPortRotation: row.viewPortRotation, generation: row.generation })),
+      });
+      t.check({
+        id: `${name}/sample-follows-display`,
+        title: `${name}: after each turn a sample has the aspect of the rectangle measured on screen, within 2 %, comes from the generation bound for that display rotation, is turned by that generation's frame rotation, and carries no EXIF (GEO-E01, sample)`,
+        pass: rows.every(
+          (row) =>
+            row.sample.outcome === 'resolved' &&
+            row.rectangle &&
+            row.sample.encoded &&
+            within(row.sample.encoded[0] / row.sample.encoded[1], row.rectangle[0] / row.rectangle[1], 0.02) &&
+            row.sample.generation === row.generation &&
+            row.sample.frameTurnedBy === row.frameRotation &&
+            row.sample.hasExif === false,
+        ),
+        actual: rows.map((row) => ({ step: row.step, rectangle: row.rectangle, frameRotation: row.frameRotation, generation: row.generation, sample: row.sample })),
+      });
+      await t.stop();
     }
-    t.check({
-      id: `${name}/aspect`,
-      title: `${name}: after each turn the capture has the aspect of the rectangle measured on screen, within 2 %`,
-      pass: rows.every((row) => row.outcome === 'resolved' && row.rectangle && within(row.displayed[0] / row.displayed[1], row.rectangle[0] / row.rectangle[1], 0.02)),
-      actual: rows,
-    });
-    t.check({
-      id: `${name}/orientation-follows-display`,
-      title: `${name}: after each turn the session is bound again for the new display rotation and the Orientation tag is the code of the rotation the delivered pixels then need — also when the rectangle kept its dimensions (C13)`,
-      pass:
-        rows.every((row) => row.tagIsCodeOfRotationLeft) &&
-        new Set(rows.map((row) => row.generation)).size === rows.length &&
-        rows[0].viewPortRotation !== rows[1].viewPortRotation &&
-        rows[0].viewPortRotation === rows[2].viewPortRotation,
-      actual: rows.map((row) => ({ step: row.step, orientation: row.orientation, frameRotation: row.frameRotation, rotationLeft: row.rotationLeft, form: row.form, viewPortRotation: row.viewPortRotation, generation: row.generation })),
-    });
-    await t.stop();
   }
 });
 
@@ -1007,6 +1418,59 @@ defineCase('preview-stream', 'The preview stream that is selected for a tall rec
     pass: rows.every((row) => row.previewInStillFamily),
     actual: rows.map((row) => ({ name: row.name, display: row.display, family: row.family, preview: row.preview, still: row.still })),
   });
+});
+
+defineCase('sample-rate', `Five samples a second for ${sampleSeconds} s (SMP-I05)`, async (t) => {
+  // A camera client that does not give its images back makes the image reader complain in the device log.
+  const queueWarnings = () =>
+    device
+      .adbRaw(['logcat', '-d', '-v', 'brief'])
+      .toString('utf8')
+      .split('\n')
+      .filter((line) => /maxImages|Unable to acquire a buffer item|Too many images/.test(line)).length;
+  await t.start({ position: 'rear', ...FULL });
+  const warningsBefore = queueWarnings();
+  const installsBefore = countLines(/ analyzer installed on g/);
+  const total = sampleSeconds * 5;
+  const outcomes = {};
+  const callMs = [];
+  const started = Date.now();
+  for (let index = 0; index < total; index++) {
+    const wait = started + index * 200 - Date.now();
+    if (wait > 0) {
+      await sleep(wait);
+    }
+    const record = await harness.call('captureSample', { quality: 85 });
+    const outcome = record.outcome === 'resolved' ? 'resolved' : `${record.outcome}: ${record.error}`;
+    outcomes[outcome] = (outcomes[outcome] ?? 0) + 1;
+    callMs.push(record.durationMs);
+  }
+  const elapsedMs = Date.now() - started;
+  const sorted = [...callMs].sort((a, b) => a - b);
+  const result = {
+    asked: total,
+    outcomes,
+    elapsedMs,
+    perSecond: Math.round((total * 10_000) / elapsedMs) / 10,
+    medianCallMs: sorted[Math.floor(sorted.length / 2)] ?? null,
+    slowestCallMs: sorted.at(-1) ?? null,
+    analyzerInstalls: countLines(/ analyzer installed on g/) - installsBefore,
+    imageQueueWarnings: queueWarnings() - warningsBefore,
+  };
+  measurements.sampleRate = result;
+  t.check({
+    id: 'all-resolve',
+    title: `All ${total} samples resolve, with one analyzer installed once for all of them`,
+    pass: outcomes.resolved === total && result.analyzerInstalls === 1,
+    actual: result,
+  });
+  t.check({
+    id: 'no-image-queue-warnings',
+    title: 'The device log has no image-queue warning from the run: every frame was given back',
+    pass: result.imageQueueWarnings === 0,
+    actual: { imageQueueWarnings: result.imageQueueWarnings },
+  });
+  await t.stop();
 });
 
 /** The memory readings the backend logs for a capture, taken inside the process while its bitmaps exist. */

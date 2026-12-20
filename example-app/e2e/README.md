@@ -110,7 +110,7 @@ The snapshots under `e2e/baseline/` describe the Camera1 backend. A replacement 
 to pass by re-recording them. It is run with an expected-change manifest:
 
 ```sh
-node e2e/android-baseline.mjs --expected-changes e2e/expected-changes/android-camerax-stage2.json
+node e2e/android-baseline.mjs --expected-changes e2e/expected-changes/android-camerax-stage3a.json
 ```
 
 The manifest lists every difference the backend is meant to show, each under the decision or
@@ -149,10 +149,31 @@ of a capture has the shape of the preview rectangle measured in a screenshot and
 default pixel ceiling, in both EXIF modes, as base64 and as a file, for both lenses; what `width`
 and `height` mean; `quality` (the quantisation table read from the bytes changes with it); the EXIF
 orientation at several display rotations and the absence of EXIF in normalised output; a fixed-size
-rectangle while the device is turned; the footer preset (`paddingBottom` with the height omitted, in
-front of the page and behind it); which preview stream was selected; and a burst of captures with
-memory samples. `--only` and `--skip` take case ids, `--burst <n>` sets the length of the burst.
-`measurements.json` holds the sizes, timings and memory samples.
+rectangle while the device is turned, for both lenses, with a capture and a sample after each turn;
+the footer preset (`paddingBottom` with the height omitted, in front of the page and behind it);
+which preview stream was selected; and a burst of captures with memory samples. `--only` and `--skip`
+take case ids, `--burst <n>` sets the length of the burst. `measurements.json` holds the sizes,
+timings and memory samples.
+
+Samples have cases of their own. `sample`: for both lenses, with and without `storeToFile`, a sample
+is base64 JPEG without EXIF, is the visible region of an analysis frame turned upright, and shows
+what the preview shows; the first sample of a session and the first after the stream was idle for
+more than three seconds each resolve within 500 ms as the page sees it, and the device log shows the
+analyzer being installed, kept, released and installed again. `sample-quality`: 20, 100, 20, omitted
+and 0 in one session, and the rejection of a value outside 0–100. `sample-rate`: five samples a
+second for a minute (`--sample-seconds <n>`), all resolved, with no image-queue warning in the device
+log.
+
+`large-request` asks for 8000 x 6000 from four rectangles (the whole screen, a square, one a little
+less elongated than 16:9, and an upright one of exactly 3:4, which a 4:3 stream fills whole). What has to happen depends on the camera, so the run works it out
+first, on the host, from the still sizes the session logged when it bound (`lib/still-streams.mjs`):
+when a size on offer can be counted on for more of the rectangle than the bound one shows, the first
+request has to bind that size once - the call is held until the new stream shows a frame - and the repeat must not bind
+anything; when none does, nothing may be rebound and the backend has to log the visible part and the
+picture size it returned instead. Either way the picture is the whole visible part of the stream
+that is bound afterwards, inside the box, with the rectangle's aspect, and a capture without both
+dimensions afterwards is under the default ceiling. On a device where a rebind happens the run also
+calls `stop()` while a capture waits for the larger stream.
 
 Both Android runs turn the display by switching automatic rotation off and setting the rotation.
 They read the two settings first and put them back when they end — also when they fail or are
@@ -182,7 +203,8 @@ could not have told a wrong photo from a right one in that view.
 
 The front camera's preview is a mirror image. Its normalised photo is mirrored the same way and is
 compared as it is; its EXIF-preserving photo holds the sensor's pixels, which are not mirrored, and
-is compared after mirroring it.
+is compared after mirroring it. A sample is never mirrored and has no EXIF: the rear camera's is
+compared as it is, the front camera's after mirroring it.
 
 The whole photo is compared with the whole preview on screen. The photo is of the rectangle the
 plugin laid out, and the run checks that this rectangle is what is visible: it reads the rectangle

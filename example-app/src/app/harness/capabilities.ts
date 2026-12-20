@@ -7,10 +7,10 @@
  * It describes the plugin as it is today, including behaviour that contradicts the TypeScript
  * documentation. It is not a statement of what the plugin should do.
  *
- * Android is described at stage 2 of its migration from Camera1 to CameraX, an intermediate state
- * that is not released: preview, readiness, flip and still capture run on CameraX; sampling, flash,
+ * Android is described at stage 3A of its migration from Camera1 to CameraX, an intermediate state
+ * that is not released: preview, readiness, flip, still capture and sampling run on CameraX; flash,
  * opacity, gestures and recording keep their entry points and reject with a fixed message until the
- * next stage adds them. Those entries carry the note `ANDROID_STAGE_2`.
+ * rest of stage 3 adds them. Those entries carry the note `ANDROID_NEXT_STAGE`.
  */
 
 export type HarnessPlatform = 'android' | 'ios' | 'web';
@@ -68,12 +68,12 @@ const yes = (note?: string): PlatformSupport => ({ level: 'supported', note });
 const partial = (note: string): PlatformSupport => ({ level: 'partial', note });
 const no = (note: string): PlatformSupport => ({ level: 'unsupported', note });
 
-/** The message suffix the Android backend rejects with for a method its next migration stage adds. */
-export const ANDROID_STAGE_2 = 'not available in this build (migration stage 2)';
-/** A method that rejects with `<method> is ANDROID_STAGE_2`. */
-const nextStage = (): PlatformSupport => no(`rejects: ${ANDROID_STAGE_2}`);
+/** The message suffix the Android backend rejects with for a method the rest of migration stage 3 adds. */
+export const ANDROID_NEXT_STAGE = 'not available in this build (migration stage 3a)';
+/** A method that rejects with `<method> is ANDROID_NEXT_STAGE`. */
+const nextStage = (): PlatformSupport => no(`rejects: ${ANDROID_NEXT_STAGE}`);
 /** An option of such a method. */
-const nextStageOption = (): PlatformSupport => no(`the method rejects: ${ANDROID_STAGE_2}`);
+const nextStageOption = (): PlatformSupport => no(`the method rejects: ${ANDROID_NEXT_STAGE}`);
 
 export const COVERAGE_ITEMS: readonly CoverageItem[] = [
   // Methods
@@ -117,7 +117,11 @@ export const COVERAGE_ITEMS: readonly CoverageItem[] = [
     kind: 'method',
     label: 'captureSample()',
     exercisedBy: 'Dock → Sample; Live → Sample, repeated sampling',
-    support: { android: nextStage(), ios: yes(), web: partial('identical to capture()') },
+    support: {
+      android: yes('one frame of the preview stream, cut to the preview rectangle and upright; never mirrored; always base64'),
+      ios: yes(),
+      web: partial('identical to capture()'),
+    },
   },
   {
     id: 'getSupportedFlashModes',
@@ -258,7 +262,7 @@ export const COVERAGE_ITEMS: readonly CoverageItem[] = [
     kind: 'start-option',
     label: 'storeToFile',
     exercisedBy: 'Configure → Output; Results shows the path and the WebView URL',
-    support: { android: yes('capture(); captureSample() is not available in this build'), ios: yes(), web: no('ignored') },
+    support: { android: yes('capture() only; captureSample() returns base64 whatever it says'), ios: yes(), web: no('ignored') },
   },
   {
     id: 'start.disableExifHeaderStripping',
@@ -284,7 +288,7 @@ export const COVERAGE_ITEMS: readonly CoverageItem[] = [
     label: 'disableAudio',
     exercisedBy: 'Configure → Behaviour; record with and without audio',
     support: {
-      android: partial(`ignored; recording is ${ANDROID_STAGE_2}`),
+      android: partial(`ignored; recording is ${ANDROID_NEXT_STAGE}`),
       ios: yes(),
       web: yes('omitting it asks for the microphone'),
     },
@@ -295,7 +299,7 @@ export const COVERAGE_ITEMS: readonly CoverageItem[] = [
     label: 'enableOpacity',
     exercisedBy: 'Configure → Behaviour; then Live → Opacity',
     support: {
-      android: partial(`accepted, no effect: opacity is ${ANDROID_STAGE_2}`),
+      android: partial(`accepted, no effect: opacity is ${ANDROID_NEXT_STAGE}`),
       ios: no('ignored'),
       web: partial('opacity works without it'),
     },
@@ -306,7 +310,7 @@ export const COVERAGE_ITEMS: readonly CoverageItem[] = [
     label: 'enableZoom',
     exercisedBy: 'Configure → Behaviour; pinch inside the preview, tap to focus',
     support: {
-      android: partial(`accepted, no effect: pinch zoom and tap to focus are ${ANDROID_STAGE_2}`),
+      android: partial(`accepted, no effect: pinch zoom and tap to focus are ${ANDROID_NEXT_STAGE}`),
       ios: yes(),
       web: no('ignored'),
     },
@@ -330,7 +334,9 @@ export const COVERAGE_ITEMS: readonly CoverageItem[] = [
     label: 'capture: width',
     exercisedBy: 'Live → Capture',
     support: {
-      android: yes('with height: the picture fits inside both, keeps the preview framing and is never enlarged; alone: ignored'),
+      android: yes(
+        'with height: the picture fits inside both, keeps the preview framing and is never enlarged - a request for more than the current still stream holds binds a larger one once, when the camera has one; alone: ignored',
+      ),
       ios: partial('ignored'),
       web: partial('ignored'),
     },
@@ -341,7 +347,9 @@ export const COVERAGE_ITEMS: readonly CoverageItem[] = [
     label: 'capture: height',
     exercisedBy: 'Live → Capture',
     support: {
-      android: yes('with width: the picture fits inside both, keeps the preview framing and is never enlarged; alone: ignored'),
+      android: yes(
+        'with width: the picture fits inside both, keeps the preview framing and is never enlarged - a request for more than the current still stream holds binds a larger one once, when the camera has one; alone: ignored',
+      ),
       ios: partial('ignored'),
       web: partial('ignored'),
     },
@@ -351,7 +359,11 @@ export const COVERAGE_ITEMS: readonly CoverageItem[] = [
     kind: 'call-option',
     label: 'captureSample: quality',
     exercisedBy: 'Live → Sample',
-    support: { android: nextStageOption(), ios: yes(), web: partial('omitted switches the output to PNG') },
+    support: {
+      android: yes('integers 0 to 100, omitted means 85; a value outside rejects'),
+      ios: yes(),
+      web: partial('omitted switches the output to PNG'),
+    },
   },
   {
     id: 'setOpacity.opacity',

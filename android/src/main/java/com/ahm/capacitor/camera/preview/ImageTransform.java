@@ -90,6 +90,7 @@ final class ImageTransform {
         final int displayedHeight;
         /** The orientation tag to write, or 0 when the output carries no EXIF at all. */
         final int exifOrientation;
+        /** How the size of a still was decided; null for a sample, whose size is the region's. */
         final StillSizePolicy.Result size;
 
         Plan(
@@ -530,6 +531,27 @@ final class ImageTransform {
             0,
             size
         );
+    }
+
+    /**
+     * Decides the transform for one sample: the visible region of a frame of the stream, turned
+     * upright, at the frame's own resolution. A sample is never scaled, carries no EXIF and is not
+     * mirrored by itself; {@code mirror} exists for the one source that arrives mirrored - the
+     * preview view of a front camera - and turns that picture back.
+     *
+     * @param crop the visible region in buffer coordinates
+     * @param rotationDegrees how far the buffer is turned clockwise to be upright on the display
+     * @param mirror whether the upright picture is flipped left to right
+     */
+    static Plan planSample(Region crop, int rotationDegrees, boolean mirror) {
+        if (crop == null || crop.width() < 1 || crop.height() < 1) {
+            throw new IllegalArgumentException("crop must not be empty");
+        }
+        int rotation = normalizeRotation(rotationDegrees);
+        boolean swap = swapsAxes(rotation);
+        int width = swap ? crop.height() : crop.width();
+        int height = swap ? crop.width() : crop.height();
+        return new Plan(crop, 1, crop.width(), crop.height(), rotation, mirror, width, height, width, height, 0, null);
     }
 
     private static int divideRoundingUp(int value, int divisor) {

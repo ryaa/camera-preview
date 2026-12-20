@@ -25,11 +25,11 @@ import com.getcapacitor.annotation.PermissionCallback;
  * host-level effects of {@code start()} and {@code stop()} (orientation lock, WebView transparency,
  * stacking order). Everything about the camera is in {@link CameraXPreviewSession}.
  *
- * <p><b>Migration stage 2 - intermediate, not releasable.</b> The Android backend is CameraX.
- * {@code start}, {@code stop}, {@code isCameraStarted}, {@code flip} and {@code capture} are
- * implemented. {@code captureSample}, {@code getSupportedFlashModes}, {@code setFlashMode},
+ * <p><b>Migration stage 3A - intermediate, not releasable.</b> The Android backend is CameraX.
+ * {@code start}, {@code stop}, {@code isCameraStarted}, {@code flip}, {@code capture} and
+ * {@code captureSample} are implemented. {@code getSupportedFlashModes}, {@code setFlashMode},
  * {@code setOpacity}, {@code startRecordVideo} and {@code stopRecordVideo} keep their entry points
- * and reject with a fixed message until the next stage adds them; the start options
+ * and reject with a fixed message until the rest of stage 3 adds them; the start options
  * {@code enableZoom} and {@code enableOpacity} are accepted and have no effect yet.
  */
 @CapacitorPlugin(name = "CameraPreview", permissions = { @Permission(strings = { CAMERA }, alias = CameraPreview.CAMERA_PERMISSION_ALIAS) })
@@ -39,8 +39,8 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
 
     static final String ERROR_NOT_RUNNING = "Camera is not running";
 
-    /** Suffix of the rejection of every method that the next migration stage adds. */
-    static final String STAGE_2_PLACEHOLDER = " is not available in this build (migration stage 2)";
+    /** Suffix of the rejection of every method that the rest of migration stage 3 adds. */
+    static final String NEXT_STAGE_PLACEHOLDER = " is not available in this build (migration stage 3a)";
 
     // Pending Capacitor calls. Each slot is claimed atomically so a second request can never
     // overwrite a pending callback id, and is emptied by whoever settles the call, so every call
@@ -158,8 +158,47 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
     }
 
     @PluginMethod
-    public void captureSample(PluginCall call) {
-        rejectUntilNextStage(call, "captureSample");
+    public void captureSample(final PluginCall call) {
+        // Like capture(): the admission and the request both run on the main thread, which owns
+        // the session.
+        bridge
+            .getActivity()
+            .runOnUiThread(
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        CameraXPreviewSession activeSession = session;
+                        if (activeSession == null || !activeSession.hasCamera()) {
+                            call.reject(ERROR_NOT_RUNNING);
+                            return;
+                        }
+
+                        // The same rule as for capture(): an omitted quality is 85; 0 to 100 are
+                        // valid; anything else is refused before any camera work, never clamped.
+                        StillCaptureOptions options = StillCaptureOptions.of(
+                            call.getInt("quality", StillCaptureOptions.DEFAULT_QUALITY),
+                            null,
+                            null
+                        );
+                        String invalid = options.validate();
+                        if (invalid != null) {
+                            call.reject(invalid);
+                            return;
+                        }
+
+                        if (!snapshotCallbackId.claim(call.getCallbackId())) {
+                            call.reject(SampleCallGate.ERROR_IN_PROGRESS);
+                            return;
+                        }
+                        bridge.saveCall(call);
+
+                        // A preview that is not ready rejects the call through onSampleTakenError,
+                        // with the message it has always had. The sample is base64 whatever
+                        // storeToFile says, as it always was on Android.
+                        activeSession.takeSample(options.quality);
+                    }
+                }
+            );
     }
 
     @SuppressLint("WrongConstant")
@@ -215,7 +254,7 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
             return;
         }
 
-        call.reject("setFlashMode" + STAGE_2_PLACEHOLDER);
+        call.reject("setFlashMode" + NEXT_STAGE_PLACEHOLDER);
     }
 
     @PluginMethod
@@ -395,6 +434,18 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
     }
 
     @Override
+    public void onSampleTaken(String sample) {
+        JSObject jsObject = new JSObject();
+        jsObject.put("value", sample);
+        resolvePendingCall(snapshotCallbackId, jsObject, "onSampleTaken");
+    }
+
+    @Override
+    public void onSampleTakenError(String message) {
+        rejectPendingCall(snapshotCallbackId, message);
+    }
+
+    @Override
     public void onCameraStarted() {
         // Reached only once the preview showed its first frame (issue #424).
         PluginCall pluginCall = consumePendingCall(cameraStartCallbackId);
@@ -441,7 +492,7 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
     }
 
     /**
-     * Rejects a method that the next migration stage adds. Without a running camera it rejects as
+     * Rejects a method that the rest of migration stage 3 adds. Without a running camera it rejects as
      * it always has; with one, the message names the method and the stage, so a caller can tell a
      * missing feature of this build from a failure.
      */
@@ -450,7 +501,7 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
             call.reject(ERROR_NOT_RUNNING);
             return;
         }
-        call.reject(method + STAGE_2_PLACEHOLDER);
+        call.reject(method + NEXT_STAGE_PLACEHOLDER);
     }
 
     /**
