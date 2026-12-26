@@ -143,7 +143,8 @@ const DEADLINES_MS: Record<MethodName, number> = {
   capture: 20_000,
   captureSample: 10_000,
   getSupportedFlashModes: 5_000,
-  setFlashMode: 5_000,
+  // Above the five seconds the Android plugin gives a torch change, so that its own answer is seen.
+  setFlashMode: 8_000,
   setOpacity: 3_000,
   startRecordVideo: 10_000,
   stopRecordVideo: 15_000,

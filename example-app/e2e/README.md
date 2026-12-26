@@ -110,7 +110,7 @@ The snapshots under `e2e/baseline/` describe the Camera1 backend. A replacement 
 to pass by re-recording them. It is run with an expected-change manifest:
 
 ```sh
-node e2e/android-baseline.mjs --expected-changes e2e/expected-changes/android-camerax-stage3a.json
+node e2e/android-baseline.mjs --expected-changes e2e/expected-changes/android-camerax-stage3b.json
 ```
 
 The manifest lists every difference the backend is meant to show, each under the decision or
@@ -142,7 +142,45 @@ copy a run's output into the manifest unread.
 
 ```sh
 node e2e/android-camerax.mjs                  # or: npm run e2e:android:camerax
+ANDROID_SERIAL=emulator-5554 node e2e/android-camerax.mjs    # with more than one device attached
 ```
+
+This run works on a test emulator only, and on one device from its first command to its last
+(`lib/target.mjs`). It starts and stops the app, changes two system settings and makes the system
+refuse the camera, so it settles which device that is done to before it does any of it:
+
+- The device is chosen once: `ANDROID_SERIAL` when it is set, otherwise the only device
+  `adb devices` lists. With several devices and none named the run ends; it does not let adb pick.
+- It has to be a verified test emulator — a serial of the form `emulator-<port>` and the four
+  properties listed under "What a run changes about the device" below — and it has to say which
+  boot of which device it is (`/proc/sys/kernel/random/boot_id`). A phone, a device whose
+  properties cannot be read, and a device that is offline or unauthorised are refused.
+- Every adb command after that names the serial (`adb -s <serial> …`): the ones that read, the
+  ones that write, the ones that put something back, and the ones the signal handlers send. A
+  device that is unplugged, or replaced by another one, is not followed.
+- A serial is not a device: an emulator started on the port of one that was stopped answers under
+  the same serial. So the run stays on one instance as well — the boot it read the boot id of —
+  and one guard in `lib/adb.mjs` stands in front of every command from then on. What runs on the
+  device (`shell`, `exec-out`, `logcat`) carries the check in the same shell line and is carried
+  out only where the boot id is the pinned one; what adb does on the host or through the console
+  (`forward`, `emu`) is preceded by one such check, and the events of a two-finger gesture by one
+  check before the gesture and one after it, not one per event. The page behind the forwarded port
+  is only attached to after such a check. Reads are guarded like writes, so no answer the run goes
+  by comes from another instance.
+- When the instance is gone, answers with another boot id, or does not say which boot it is, the
+  run ends there: `android-camerax: the run stops here: … Nothing more is asked of whatever answers
+  as emulator-<port>`, exit code 1. No retry, no optional read and no recovery step goes on with
+  whatever answers now — it is not attached to, reset, rotated, touched, started or forwarded to.
+  An app that dies on the same instance is still started again as before. What the run changed is
+  put back only on the instance that is positively the one it changed; otherwise it is reported
+  (`cleanup FAILED …`, `android-camerax: NOT put back: …`) and nothing is written. A port that
+  was forwarded on the host is left as it is in that case; `adb forward --remove tcp:<port>`
+  removes it.
+
+When the device is refused the run ends with exit code 2 and one line that says why, before the
+app is launched and before anything is written (`android-camerax: the device R58… is not a
+verified test emulator (…)`). `android-baseline.mjs` is not affected: it selects its device the way
+`adb` does, as described above.
 
 Checks that only the CameraX backend can meet, through the same automation entry point: the picture
 of a capture has the shape of the preview rectangle measured in a screenshot and stays under the
@@ -175,9 +213,201 @@ that is bound afterwards, inside the box, with the rectangle's aspect, and a cap
 dimensions afterwards is under the default ceiling. On a device where a rebind happens the run also
 calls `stop()` while a capture waits for the larger stream.
 
+### Flash, opacity, touches and the host activity
+
+Six cases are about the controls of a running preview and what it does to the activity that hosts it. They read what the session logged for a
+step — each step is preceded by a mark the run writes into the device log, and only the lines after
+the mark count — and they look at the screen. A call that resolves is not taken as proof of anything
+else: that a flash fired, a torch was lit or a lens moved cannot be seen from here and is not claimed.
+
+`flash`: for both lenses, the list `getSupportedFlashModes()` answers against the flash unit the
+session logged (four modes with one, an empty list without); every mode and a capture in it; values
+that are no mode, in the wrong case, empty, missing or not a string; two changes asked for in one
+turn; `flip()`, a new session and HOME-and-back. On a lens without a flash unit every mode is
+rejected, `off` included, and the checks that need a mode other than `off` are listed as not run with
+the reason.
+
+`opacity`: both lenses, in front of the page and behind it, with and without `enableOpacity`. The
+alpha on screen at 0.5, 0 and 1 is worked out from three screenshots (`lib/blend.mjs`): the preview
+at full strength, what is behind it (the magenta backdrop in front of the page, the window's own
+background behind it) and the mixture. When the two screenshots at full strength are the same
+picture the pixels themselves are fitted and the limit is narrow (0.46 to 0.54); a camera whose
+picture moves gets the mean colours and a wider one (0.38 to 0.62). The page around or above the
+preview must stay at full strength, and at alpha 0 `isCameraStarted()`, a capture and a sample must
+answer as at alpha 1. Without `enableOpacity` every call must resolve and the screen must not change.
+Once, values the form of the app would not send (2, -0.5, a string, `null`, nothing) go straight to
+the bridge, the alpha is followed over a `flip()`, and a new session must begin opaque.
+
+`gestures`: real touches. A tap, a drag, a long press and BACK are sent with `adb shell input`. Two
+fingers are sent through the emulator's console (`adb emu event send`, `lib/touch.mjs`) as multi-touch
+reports for the virtual touch screen, because the shell may not write to the input device itself.
+Whether the device is an emulator is not asked a second time for this: the touch helper is given
+what the run verified when it chose its device, and a property that cannot be read later does not
+turn the emulator into a phone. Since the run only works on a verified emulator, nothing here is
+"not supported by the device": when no pinch can be sent — the touch screen is not found in
+`getevent -lp`, or the fact was not passed on — the pinch checks are left out and that fails the
+case (`gestures/pinch-input`): the device could take the pinch, the run did not manage to send it.
+Without `enableZoom` a tap
+and a pinch must ask the camera for nothing. With it, in front of the page: a tap asks for focus at
+the point of the view that was touched, a tap beside the preview or on a button of the page does not
+and the button is clicked, a text field keeps the keyboard focus, a drag and a long press are no tap,
+a pinch to twice the distance doubles the ratio inside the lens's range and a pinch on the page does
+nothing, and BACK reaches the app. Behind the page, with the footer preset (`paddingBottom: 56`,
+height omitted, `toBack: true`) and a small panel of the run's own — a button, a text field and
+something to scroll — over the preview: the page keeps its clicks, scrolling and typing, a tap in the
+footer is the page's alone, and the camera is asked for focus where the page is touched over the
+preview, as Camera1 did. Last, the ratio must survive a turn of the display and HOME-and-back and be
+forgotten by `flip()` (`zoom-kept`). On a lens whose zoom range is 1 to 1 the pinch must end with no
+request, and the checks that need a ratio are listed as not run.
+
+What may leave a zoom check out, and what may not (`lib/zoom-reading.mjs`). The range of the lens is
+read from the line the session logs when a pinch ends. A range that was read and has no room in it
+is a fact about the camera, and `zoom-kept` and `zoomed-large-request` are then listed as not run
+with the range. That is the only reason. Every pinch the run sends into the preview of a session
+with `enableZoom` is read in the same way, wherever it is sent: the outward pinch and the pinch back
+in front of the page and behind it (`in-front/pinch-zooms`, `behind/pinch-zooms`), the one
+`zoom-kept` starts from, and the one before a large request. Each line the pinch logged counts, in
+whatever order, and each reading goes into one history of the lens for the whole run. A measurement
+that did not happen, or that cannot be relied on, is something else and fails the check it belongs
+to, which names it (`problems`, `reason`):
+
+- the preview rectangle was not found on screen, or no line was logged for the pinch;
+- a number in the line is no number or makes no sense (`NaN`, a range that ends before it starts, a
+  ratio outside its range);
+- the camera gave the session no zoom state, which the session logs as `range=unknown` — the
+  plugin goes on as with a lens from 1 to 1, and the run does not: nobody measured that range;
+- two readings contradict each other: two lines for one pinch with different ranges or from
+  different sessions, a range without room next to zoom requests made during the same pinch — in
+  the same line or in another, the first or the last — or the rear lens measured as fixed by one
+  pinch and as zooming by another in the same run, whichever came first;
+- no pinch could be sent at all (above).
+
+The two must not look the same: "range undefined..undefined, the lens does not zoom" is a
+measurement that failed, not a lens. On a lens that zooms no particular number of zoom requests is
+asked for, only that there was one. A pinch that must log nothing — into a session without
+`enableZoom`, below the preview, in the footer — is not a measurement and is checked as before.
+
+`zoomed-large-request`: `large-request` once more from a zoomed preview, with the flash set to `auto`
+when there is a unit. The rebind must happen once, and the zoom and the flash mode must be asked of
+the camera again before the shutter. The pictures are compared with the screenshots next to them: by
+the scene's marks when the camera shows the scene, and otherwise by the layout of light and dark on a
+coarse grid (`lib/likeness.mjs`), with the unzoomed picture as the control that has to be less alike.
+It needs a lens that zooms and a rectangle that has a larger still stream to bind. Each rectangle
+that is left out is left out for a measured reason — the list of still sizes the session logged holds
+nothing larger for it, or the zoom range has no room — and then the case is listed as not run. A
+rectangle whose facts could not be read (the list of sizes, the rectangle on screen, the pinch) is
+reported as the failed check `zoomed-large-request/measurement`, whether or not another rectangle
+could be checked.
+
+`host-state`: `lockAndroidOrientation` and the WebView's background. The orientation the activity
+asks for is read from `dumpsys activity` and, independently, the display is turned to see whether it
+follows. Covered: a lock held and released, a second `start()` and a second `stop()` that are
+rejected, a rejected `start()` that asked for a lock on top of a session without one, sessions one
+after another and `stop()` right behind `start()`, HOME-and-back, and the background after `stop()`
+against the background of the app as it was freshly launched. For that comparison the case restarts
+the app once at its beginning.
+
+The last part of `host-state` makes a start fail for real, four times: it has the system refuse the
+camera to the app (the `CAMERA` app-op of its uid is set to `ignore` with `appops set --uid`), so
+that the start is admitted, takes the lock and the page, and gets no frame; after about 10 s it
+rejects with "camera preview did not deliver a first frame within 10000ms". What such a start owes
+the host is written down in `lib/host-contract.mjs` and checked behind the page (`toBack: true`) and
+in front of it (`toBack: false` with a rectangle), each with `enableZoom` and
+`lockAndroidOrientation`. The check ids are `host-state/failed-start/<behind|in-front>/…`, and each
+title begins with its letter:
+
+| | Before any `stop()` | Check |
+| --- | --- | --- |
+| a | the start rejects; its session stays attached: a second `start()` rejects with "camera already started" and takes no lock, and `stop()` resolves | `rejects`, `stays-attached` |
+| b | the orientation lock is released: the activity asks for what it asked for before the start, and the display follows a turn | `lock-released` |
+| c | the WebView has the background of the freshly launched app | `background-restored` |
+| d | one real tap on a button of the page inside the former preview rectangle clicks it | `page-gets-the-tap` |
+| | **Afterwards** | |
+| e | that `stop()` changes neither the orientation request nor the background | `stop-changes-nothing` |
+| f | the camera is given back (the app-op is read back as it was); `start()` works and `capture()` returns a picture | `camera-given-back`, `next-start-works` |
+| g | without any `stop()`: the camera is given back, the app is left by HOME and returned to, and the same session runs again — `isCameraStarted()` is true and a capture returns a picture; it is locked again; behind the page it is seen through the page, in front of it a tap inside it no longer reaches the page; `stop()` then gives everything back | `recovery/shows-frames`, `recovery/holds-the-host-again`, `recovery/stop-gives-back` |
+
+`redundant-stop`: a `stop()` while nothing runs must reject with "camera already stopped" and leave
+the host alone. The reset the run makes before every case has itself called `stop()`, so the app is
+first left by HOME and brought back; then the orientation the activity asks for and the background of
+the WebView are measured, `stop()` is called straight through the bridge, and both are measured again
+at once. With the example app as it is this cannot show much: the activity asks for nothing and the
+WebView is white, which is exactly what a `stop()` that wrongly "restored" the host would leave — the
+case says so in its result (`redundant-stop/host-owned`, not run). It is meant to be run against a
+host that sets its own, with the values to expect:
+
+```sh
+node e2e/android-camerax.mjs --only redundant-stop --host-owned orientation=SCREEN_ORIENTATION_USER,background=42,127,63
+```
+
+The values measured before the `stop()` then have to be the host's own. Such a host is a test variant
+of the example app whose `MainActivity` sets both in `onResume()` — `setRequestedOrientation(...)` and
+`getBridge().getWebView().setBackgroundColor(...)`; it is built for the purpose and is not part of
+this repository. The orientation is given as `dumpsys activity activities` prints it
+(`mCurrentAppOrientation`); it must not be `UNSPECIFIED` or `LOCKED`, which are what the plugin
+itself goes back to or sets, and it should be one under which the display still follows
+`user_rotation` (`USER`, not `PORTRAIT`), because every run turns the display once when it starts.
+The background must not be white. Either part may be left out; the case then says which half it
+could not show.
+
+#### What a run changes about the device, and how it is put back
+
 Both Android runs turn the display by switching automatic rotation off and setting the rotation.
 They read the two settings first and put them back when they end — also when they fail or are
-interrupted (`lib/rotation.mjs`) — so a device is left as it was found.
+interrupted (`lib/rotation.mjs`) — so a device is left as it was found. The CameraX run changes one
+more thing, the camera app-op above, and is stricter about all of it:
+
+- **Only a verified test emulator is changed, and only the one the run chose.** The serial has to
+  be `emulator-<port>` and the device's own properties have to agree: `ro.boot.qemu` or
+  `ro.kernel.qemu` is 1, `ro.hardware` is `ranchu` or `goldfish`, and `ro.build.characteristics`
+  names `emulator` (`lib/camera-refusal.mjs`). The run checks this when it starts and ends with
+  exit code 2 on anything else — a phone above all — before it launches the app (see "Android
+  CameraX checks"); the fault injection checks it once more before it reads the app-op. Every
+  command carries the serial and is carried out only by the instance the run was pinned to, so
+  what was read from one device is never written to another, and neither is anything else.
+- **Nothing is written that could not be put back.** Both rotation settings are read before either
+  is written, and each has to be a value of the setting (`accelerometer_rotation` 0 or 1,
+  `user_rotation` 0 to 3) or `null`, which is what Android answers for a setting that does not
+  exist — that one is removed again afterwards. No answer at all is not `null`: when either read
+  fails, or answers something else, the run ends with exit code 2 and has written neither setting
+  (`android-camerax: the rotation settings of the device cannot be put back after the run, so the
+  run does not change them: …`). The mode of the uid is read first too, exactly as `appops get`
+  prints it; "no mode of its own" is a state, restored with `default`, and a mode that cannot be
+  read is not changed.
+- **The way back is registered before the change.** What undoes a change goes into one registry
+  (`lib/cleanup.mjs`) before the change is made.
+- **The registry runs however the run ends:** at the end of the check, at the end of the run, when a
+  case throws, when the set-up fails half way, on SIGINT (exit code 130) and on SIGTERM (143). Each
+  entry runs once, the last registered first. A `finally` alone does not do this: a signal handler
+  that calls `process.exit()` never reaches it, and the camera would stay refused.
+- **What was put back is read back, and what was not is said at once.** An app-op or a rotation
+  setting that is not what it was is a failure, and so is a device that no longer answers or is no
+  longer the one that was changed. The registry prints it on stderr the moment it happens —
+  `cleanup FAILED (the end of the check): camera app-op of <app id>: …` — and not only in the
+  report at the end, which a run that is interrupted never writes. A signal prints the failures of
+  the entries it runs itself (`cleanup FAILED on SIGINT: …`) and repeats every earlier one
+  (`cleanup FAILED before SIGINT (the end of the check) and is still not put back: …`). A run that
+  reaches its end fails the check `cleanup/restored`, prints `android-camerax: NOT put back: …` and
+  ends with exit code 1. An entry that failed is not tried a second time, and the camera is not
+  refused again in the same run once its app-op could not be put back: the mode read then would no
+  longer be the one from before the run. To look for yourself:
+  `adb -s emulator-<port> shell appops get <app id> CAMERA`.
+
+The helper tests drive all of this without a device. `test/camera-refusal.test.mjs`,
+`test/rotation.test.mjs` and `test/cleanup.test.mjs` use a simulated device, the last with child
+processes that are sent real SIGINT and SIGTERM while the simulated camera is refused and after a
+restoration that failed. `test/target.test.mjs`, `test/adb-routing.test.mjs` and
+`test/camerax-runner-target.test.mjs` put a simulated `adb` executable in the place of the real one
+(`test/fixtures/fake-adb.mjs`), so that the argument lists the wrappers of `lib/adb.mjs` really run
+it with are on record: a phone that takes the emulator's place in the middle of a run, a device
+that disappears, a named serial next to a second device, and a phone at the start. The last of the
+three starts `android-camerax.mjs` itself against that adb and a stand-in for the page.
+`test/camerax-runner-instance.test.mjs` does the same with a stand-in for the app
+(`test/fixtures/fake-app.mjs`), so that the run gets into its cases, and exchanges the emulator
+under the serial for another one with another boot id in the middle: while the run waits for the
+WebView, in its set-up, in the rotation wait of `host-state` and before a tap and a pinch. The other
+instance must not carry out a single command. Loss of a device is only ever simulated; these tests
+cannot reach a real one.
 
 ### Picture content: the test scene
 
@@ -317,4 +547,14 @@ table, image inspector, result classifier, event log), the service that wraps ev
 (including which results may still be published, and which calls may still change the recording
 state, after a reset or a restart), the control-recovery rules of the page, the automation entry
 point, and the page. The second covers the runners' own helpers: the snapshot comparison and the
-screenshot tracker.
+screenshot tracker, and the parts of the CameraX run that decide without a device — what may leave a
+zoom check out (`zoom-reading`, `zoom-plan`), the verdicts on a failed start and on a redundant
+`stop()` (`host-contract`), which device a run may work on and that every adb command stays on it
+and on the instance it was pinned to (`target`, `adb-routing`, `camerax-runner-target`,
+`camerax-runner-instance`), which device may be given a fault and how the camera app-op is put back
+(`camera-refusal`), the rotation settings (`rotation`), and the clean-up registry, with real
+signals sent to a child process (`cleanup`). `camerax-runner-pinch` lets the real runner run
+`gestures` and `zoomed-large-request` against a stand-in for the app and answers each pinch with
+the lines a scenario gives it; its runs take about a minute, side by side. None of these tests runs
+the real `adb`: those that need one bring a simulated executable and start their child processes
+with an environment in which no other can be found.

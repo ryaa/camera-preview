@@ -191,13 +191,20 @@ export const isNotColor = (rgb, tolerance = 12) => (pixel) => !near(pixel, rgb, 
 /**
  * Describes how varied a region is: the number of distinct colours (quantised to 4 bits a channel)
  * among a grid of samples. A live camera image has many; a flat background has one or two.
+ *
+ * `skipRows` (a Set of y) leaves out the samples on rows that are not the region's own - the rows
+ * of a screenshot on which the system draws its status bar and gesture handle. Without it the
+ * count depends on what the clock shows: a sample on the edge of a digit is one more colour.
  */
-export function colorVariety(image, box, samples = 24) {
+export function colorVariety(image, box, samples = 24, { skipRows = null } = {}) {
   const seen = new Set();
   for (let row = 0; row < samples; row++) {
     for (let column = 0; column < samples; column++) {
       const x = Math.min(image.width - 1, Math.round(box.left + ((column + 0.5) * box.width) / samples));
       const y = Math.min(image.height - 1, Math.round(box.top + ((row + 0.5) * box.height) / samples));
+      if (skipRows?.has(y)) {
+        continue;
+      }
       const [r, g, b] = image.at(x, y);
       seen.add(((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4));
     }

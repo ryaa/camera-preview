@@ -1,14 +1,15 @@
 {
- "title": "Android CameraX backend, migration stage 3A",
+ "title": "Android CameraX backend, migration stage 3B",
  "comment": [
-  "Judges the CameraX backend at migration stage 3A against the recorded Camera1 snapshots in e2e/baseline/, which are not modified.",
+  "Judges the CameraX backend at migration stage 3B against the recorded Camera1 snapshots in e2e/baseline/, which are not modified.",
   "Every difference and every check that no longer passes is named here with the decision or correction it implements.",
   "Entries under a decision listed in \"temporary\" describe a limitation of this intermediate stage; the stage that removes the limitation removes the entries.",
-  "Derived from the stage 2 manifest: captureSample is implemented, so nothing here accepts a placeholder rejection of it; an oversize capture request is no longer capped (D11b).",
+  "Derived from the stage 3A manifest: flash, torch and opacity are implemented, so nothing here accepts a placeholder rejection of getSupportedFlashModes, setFlashMode or setOpacity; only the two recording methods are still deferred.",
   "Design references: review-artifacts of the migration, design revision 3 (decisions D…, corrections C…).",
-  "A rule names the method or the case it applies to and the exact message: a placeholder message on any other path, or another method's message on a placeholder path, is not an expected change."
+  "A rule names the method or the case it applies to and the exact message: a placeholder message on any other path, or another method's message on a placeholder path, is not an expected change.",
+  "The recorded snapshots were taken with cameras that report a flash unit. A camera without one reports no flash modes (D6); such a device needs its own entries and has none here."
  ],
- "backendMarker": "backend=camerax stage=3a",
+ "backendMarker": "backend=camerax stage=3b",
  "decisions": {
   "D1": "capture() returns the part of the camera frame that the preview rectangle shows: same aspect and framing as the preview. The still stream is chosen under the default ceiling of 2 097 152 pixels (design revision 3, B.2/B.3), so dimensions differ from the size Camera1 picked.",
   "D1s": "captureSample() returns one frame of the analysis stream, cut to the part the preview rectangle shows and turned upright; it is never mirrored and is base64 whatever storeToFile says. Same aspect and framing as the preview, at the analysis stream's resolution. Camera1 returned the whole preview buffer.",
@@ -19,42 +20,20 @@
   "C2": "paddingBottom applies also when height is omitted: the preview rectangle ends that far above the bottom edge.",
   "C3": "The front camera's EXIF-preserving capture carries the orientation of its own rotation; Camera1 wrote 1, so the picture displayed sideways.",
   "C13": "The camera orientation follows a turn of the display also when the preview rectangle keeps its dimensions (fixed-size wide or square rectangle).",
-  "S3": "Temporary: getSupportedFlashModes, setFlashMode, setOpacity, startRecordVideo and stopRecordVideo reject with \"<method> is not available in this build (migration stage 3a)\" while a camera is running. The rest of stage 3 implements them."
+  "C1": "setOpacity() settles. With enableOpacity: true it resolves once the alpha is applied to the preview view; without it the call resolves at once and changes nothing. Camera1 saved the call and never settled it.",
+  "D6": "getSupportedFlashModes() reports exactly off, auto, on and torch for a lens with a flash unit and an empty list for a lens without one. Camera1 passed the camera's own list through, which on the front camera of these emulators also named red-eye.",
+  "S3": "Temporary: startRecordVideo and stopRecordVideo reject with \"<method> is not available in this build (migration stage 3b)\" while a camera is running. Stage 3C implements them."
  },
  "temporary": [
   "S3"
  ],
  "rules": [
   {
-   "id": "placeholder-message-getSupportedFlashModes",
-   "decision": "S3",
-   "path": "^[^.]+\\.getSupportedFlashModes(:[^.]+)?\\.error$",
-   "actual": {
-    "equals": "getSupportedFlashModes is not available in this build (migration stage 3a)"
-   }
-  },
-  {
-   "id": "placeholder-message-setFlashMode",
-   "decision": "S3",
-   "path": "^[^.]+\\.setFlashMode(:[^.]+)?\\.error$",
-   "actual": {
-    "equals": "setFlashMode is not available in this build (migration stage 3a)"
-   }
-  },
-  {
-   "id": "placeholder-message-setOpacity",
-   "decision": "S3",
-   "path": "^[^.]+\\.setOpacity(:[^.]+)?\\.error$",
-   "actual": {
-    "equals": "setOpacity is not available in this build (migration stage 3a)"
-   }
-  },
-  {
    "id": "placeholder-message-startRecordVideo",
    "decision": "S3",
    "path": "^[^.]+\\.startRecordVideo(:[^.]+)?\\.error$",
    "actual": {
-    "equals": "startRecordVideo is not available in this build (migration stage 3a)"
+    "equals": "startRecordVideo is not available in this build (migration stage 3b)"
    }
   },
   {
@@ -62,7 +41,7 @@
    "decision": "S3",
    "path": "^[^.]+\\.stopRecordVideo(:[^.]+)?\\.error$",
    "actual": {
-    "equals": "stopRecordVideo is not available in this build (migration stage 3a)"
+    "equals": "stopRecordVideo is not available in this build (migration stage 3b)"
    }
   },
   {
@@ -70,13 +49,13 @@
    "decision": "S3",
    "path": "^R3\\.second-startRecordVideo\\.error$",
    "actual": {
-    "equals": "startRecordVideo is not available in this build (migration stage 3a)"
+    "equals": "startRecordVideo is not available in this build (migration stage 3b)"
    }
   },
   {
    "id": "placeholder-outcome",
    "decision": "S3",
-   "path": "^[^.]+\\.(getSupportedFlashModes|setFlashMode|setOpacity|startRecordVideo|stopRecordVideo)(:[^.]+)?\\.outcome$",
+   "path": "^[^.]+\\.(startRecordVideo|stopRecordVideo)(:[^.]+)?\\.outcome$",
    "expected": {
     "matches": "^(resolved|unsettled)$"
    },
@@ -87,22 +66,9 @@
   {
    "id": "placeholder-no-result",
    "decision": "S3",
-   "path": "^[^.]+\\.(getSupportedFlashModes|setFlashMode|setOpacity|startRecordVideo|stopRecordVideo)(:[^.]+)?\\.(result|image)$",
+   "path": "^[^.]+\\.(startRecordVideo|stopRecordVideo)(:[^.]+)?\\.(result|image)$",
    "expected": {
     "present": true
-   },
-   "actual": {
-    "absent": true
-   }
-  },
-  {
-   "id": "placeholder-no-flash-modes-to-set",
-   "decision": "S3",
-   "path": "^M\\.setFlashMode:(auto|on|torch|red-eye)$",
-   "expected": {
-    "equals": {
-     "outcome": "resolved"
-    }
    },
    "actual": {
     "absent": true
@@ -124,7 +90,7 @@
    "decision": "S3",
    "path": "^R[34]\\.[^.]+\\.stopRecordVideoAfterwards$",
    "actual": {
-    "equals": "rejected: stopRecordVideo is not available in this build (migration stage 3a)"
+    "equals": "rejected: stopRecordVideo is not available in this build (migration stage 3b)"
    }
   },
   {
@@ -166,6 +132,28 @@
    },
    "actual": {
     "equals": "resolved"
+   }
+  },
+  {
+   "id": "opacity-settles",
+   "decision": "C1",
+   "path": "^L[12]\\.setOpacity\\.outcome$",
+   "expected": {
+    "equals": "unsettled"
+   },
+   "actual": {
+    "equals": "resolved"
+   }
+  },
+  {
+   "id": "front-lens-red-eye-not-offered",
+   "decision": "D6",
+   "path": "^C\\.getSupportedFlashModes\\.result\\.result\\.4$",
+   "expected": {
+    "equals": "red-eye"
+   },
+   "actual": {
+    "absent": true
    }
   }
  ],
@@ -1027,58 +1015,17 @@
  },
  "checks": [
   {
-   "id": "A/flash-modes",
-   "decision": "S3",
-   "actual": {
-    "absent": true
-   }
-  },
-  {
-   "id": "L1/set-opacity-never-settles",
-   "decision": "S3",
-   "actual": {
-    "equals": {
-     "outcome": "rejected",
-     "error": "setOpacity is not available in this build (migration stage 3a)"
-    }
-   }
-  },
-  {
-   "id": "L2/set-opacity-never-settles",
-   "decision": "S3",
-   "actual": {
-    "equals": {
-     "outcome": "rejected",
-     "error": "setOpacity is not available in this build (migration stage 3a)"
-    }
-   }
-  },
-  {
-   "id": "M/reported-modes-accepted",
-   "decision": "S3",
-   "actual": {
-    "equals": []
-   }
-  },
-  {
-   "id": "M/unknown-mode-rejected",
-   "decision": "S3",
-   "actual": {
-    "equals": "setFlashMode is not available in this build (migration stage 3a)"
-   }
-  },
-  {
    "id": "R/start-resolves-immediately",
    "decision": "S3",
    "actual": {
-    "matches": "^\\{\"outcome\":\"rejected\",\"error\":\"startRecordVideo is not available in this build \\(migration stage 3a\\)\",\"ms\":\\d+\\}$"
+    "matches": "^\\{\"outcome\":\"rejected\",\"error\":\"startRecordVideo is not available in this build \\(migration stage 3b\\)\",\"ms\":\\d+\\}$"
    }
   },
   {
    "id": "R/stop-returns-path",
    "decision": "S3",
    "actual": {
-    "equals": "stopRecordVideo is not available in this build (migration stage 3a)"
+    "equals": "stopRecordVideo is not available in this build (migration stage 3b)"
    }
   },
   {
@@ -1094,7 +1041,7 @@
    "actual": {
     "equals": {
      "outcome": "rejected",
-     "error": "startRecordVideo is not available in this build (migration stage 3a)"
+     "error": "startRecordVideo is not available in this build (migration stage 3b)"
     }
    }
   },
@@ -1102,21 +1049,21 @@
    "id": "R2/stop-returns-path",
    "decision": "S3",
    "actual": {
-    "equals": "stopRecordVideo is not available in this build (migration stage 3a)"
+    "equals": "stopRecordVideo is not available in this build (migration stage 3b)"
    }
   },
   {
    "id": "R2/file-is-readable",
    "decision": "S3",
    "actual": {
-    "equals": "no file path in the result: \"stopRecordVideo is not available in this build (migration stage 3a)\""
+    "equals": "no file path in the result: \"stopRecordVideo is not available in this build (migration stage 3b)\""
    }
   },
   {
    "id": "R2/max-duration-honoured",
    "decision": "S3",
    "actual": {
-    "equals": "no file path in the result: \"stopRecordVideo is not available in this build (migration stage 3a)\""
+    "equals": "no file path in the result: \"stopRecordVideo is not available in this build (migration stage 3b)\""
    }
   },
   {
@@ -1166,6 +1113,24 @@
    "decision": "D1s",
    "actual": {
     "matches": "\"deltaPercent\":0[,}]"
+   }
+  },
+  {
+   "id": "L1/set-opacity-never-settles",
+   "decision": "C1",
+   "actual": {
+    "equals": {
+     "outcome": "resolved"
+    }
+   }
+  },
+  {
+   "id": "L2/set-opacity-never-settles",
+   "decision": "C1",
+   "actual": {
+    "equals": {
+     "outcome": "resolved"
+    }
    }
   }
  ]

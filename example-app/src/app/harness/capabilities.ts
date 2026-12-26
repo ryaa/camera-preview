@@ -7,10 +7,11 @@
  * It describes the plugin as it is today, including behaviour that contradicts the TypeScript
  * documentation. It is not a statement of what the plugin should do.
  *
- * Android is described at stage 3A of its migration from Camera1 to CameraX, an intermediate state
- * that is not released: preview, readiness, flip, still capture and sampling run on CameraX; flash,
- * opacity, gestures and recording keep their entry points and reject with a fixed message until the
- * rest of stage 3 adds them. Those entries carry the note `ANDROID_NEXT_STAGE`.
+ * Android is described at stage 3B of its migration from Camera1 to CameraX, an intermediate state
+ * that is not released: preview, readiness, flip, still capture, sampling, flash and torch, opacity,
+ * pinch zoom and tap to focus run on CameraX; the two recording methods keep their entry points and
+ * reject with a fixed message until stage 3C adds them. Those entries carry the note
+ * `ANDROID_NEXT_STAGE`.
  */
 
 export type HarnessPlatform = 'android' | 'ios' | 'web';
@@ -69,7 +70,7 @@ const partial = (note: string): PlatformSupport => ({ level: 'partial', note });
 const no = (note: string): PlatformSupport => ({ level: 'unsupported', note });
 
 /** The message suffix the Android backend rejects with for a method the rest of migration stage 3 adds. */
-export const ANDROID_NEXT_STAGE = 'not available in this build (migration stage 3a)';
+export const ANDROID_NEXT_STAGE = 'not available in this build (migration stage 3b)';
 /** A method that rejects with `<method> is ANDROID_NEXT_STAGE`. */
 const nextStage = (): PlatformSupport => no(`rejects: ${ANDROID_NEXT_STAGE}`);
 /** An option of such a method. */
@@ -128,14 +129,24 @@ export const COVERAGE_ITEMS: readonly CoverageItem[] = [
     kind: 'method',
     label: 'getSupportedFlashModes()',
     exercisedBy: 'Live → Flash → Query',
-    support: { android: nextStage(), ios: yes(), web: no('throws "not supported under the web platform"') },
+    support: {
+      android: yes('off, auto, on and torch when the lens in use has a flash unit, an empty list when it has none; asked again after flip()'),
+      ios: yes(),
+      web: no('throws "not supported under the web platform"'),
+    },
   },
   {
     id: 'setFlashMode',
     kind: 'method',
     label: 'setFlashMode()',
     exercisedBy: 'Live → Flash chips, including an unsupported value',
-    support: { android: nextStage(), ios: yes(), web: no('throws "not supported under the web platform"') },
+    support: {
+      android: yes(
+        'one change at a time; rejects a mode the lens does not report, and any change while a capture is in progress; kept across rotation and pause, back to off after flip() and for a new start()',
+      ),
+      ios: yes(),
+      web: no('throws "not supported under the web platform"'),
+    },
   },
   {
     id: 'setOpacity',
@@ -143,7 +154,7 @@ export const COVERAGE_ITEMS: readonly CoverageItem[] = [
     label: 'setOpacity()',
     exercisedBy: 'Live → Opacity → Apply',
     support: {
-      android: nextStage(),
+      android: yes('needs enableOpacity at start(); without it the call resolves and changes nothing'),
       ios: no('method is not registered'),
       web: yes('ignores opacity 0'),
     },
@@ -299,7 +310,7 @@ export const COVERAGE_ITEMS: readonly CoverageItem[] = [
     label: 'enableOpacity',
     exercisedBy: 'Configure → Behaviour; then Live → Opacity',
     support: {
-      android: partial(`accepted, no effect: opacity is ${ANDROID_NEXT_STAGE}`),
+      android: yes('omitted means false: setOpacity() then resolves without changing the preview'),
       ios: no('ignored'),
       web: partial('opacity works without it'),
     },
@@ -310,7 +321,7 @@ export const COVERAGE_ITEMS: readonly CoverageItem[] = [
     label: 'enableZoom',
     exercisedBy: 'Configure → Behaviour; pinch inside the preview, tap to focus',
     support: {
-      android: partial(`accepted, no effect: pinch zoom and tap to focus are ${ANDROID_NEXT_STAGE}`),
+      android: yes('pinch to zoom and tap to focus, inside the preview rectangle only; zoom is kept across rotation and pause and forgotten on flip()'),
       ios: yes(),
       web: no('ignored'),
     },
@@ -370,14 +381,18 @@ export const COVERAGE_ITEMS: readonly CoverageItem[] = [
     kind: 'call-option',
     label: 'setOpacity: opacity',
     exercisedBy: 'Live → Opacity slider, including 0 and 1',
-    support: { android: nextStageOption(), ios: no('method is not registered'), web: partial('ignores 0') },
+    support: {
+      android: yes('0 to 1; a value outside is brought to the nearer end, a missing one means 1'),
+      ios: no('method is not registered'),
+      web: partial('ignores 0'),
+    },
   },
   {
     id: 'setFlashMode.flashMode',
     kind: 'call-option',
     label: 'setFlashMode: flashMode',
     exercisedBy: 'Live → Flash chips',
-    support: { android: nextStageOption(), ios: yes(), web: no('method throws') },
+    support: { android: yes('off, auto, on or torch, spelled exactly so'), ios: yes(), web: no('method throws') },
   },
   {
     id: 'startRecordVideo.position',

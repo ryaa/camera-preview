@@ -14,13 +14,22 @@ import android.hardware.camera2.CameraManager;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
 import android.util.Base64;
+import android.view.InputDevice;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.View;
+import androidx.camera.core.CameraControl;
+import androidx.camera.core.CameraInfo;
 import androidx.camera.core.CameraState;
+import androidx.camera.core.FocusMeteringAction;
+import androidx.camera.core.FocusMeteringResult;
 import androidx.camera.core.SurfaceRequest;
 import androidx.camera.view.PreviewView;
 import androidx.exifinterface.media.ExifInterface;
 import androidx.lifecycle.LiveData;
 import androidx.test.core.app.ActivityScenario;
 import androidx.test.platform.app.InstrumentationRegistry;
+import com.google.common.util.concurrent.ListenableFuture;
 import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -31,8 +40,11 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -130,6 +142,26 @@ final class SessionRig implements AutoCloseable {
         @Override
         public void onSampleTakenError(String message) {
             sampleReport("sampleError", message);
+        }
+
+        @Override
+        public void onFlashModeSet() {
+            flashReport("flash", null);
+        }
+
+        @Override
+        public void onFlashModeError(String message) {
+            flashReport("flashError", message);
+        }
+
+        @Override
+        public void onPreviewFailed(CameraXPreviewSession failed) {
+            hostReport("previewFailed", failed);
+        }
+
+        @Override
+        public void onPreviewRecovered(CameraXPreviewSession recovered) {
+            hostReport("previewRecovered", recovered);
         }
     }
 
@@ -295,6 +327,243 @@ final class SessionRig implements AutoCloseable {
             Collections.sort(ascending, (first, second) -> Long.compare((long) first[0] * first[1], (long) second[0] * second[1]));
             return ascending;
         }
+
+        @Override
+        boolean hasFlashUnit(boolean reported) {
+            RuntimeException unreadable = flashUnitFailure;
+            if (unreadable != null) {
+                throw unreadable;
+            }
+            Boolean forced = flashUnitOverride;
+            return forced != null ? forced : reported;
+        }
+
+        @Override
+        ListenableFuture<Void> enableTorch(CameraControl control, boolean on) {
+            Handling handling = torchHandling;
+            ManualFuture<Void> own = handling == Handling.CAMERA ? null : new ManualFuture<Void>();
+            torchRequests.add(new TorchRequest(on, own, SystemClock.uptimeMillis()));
+            if (own == null) {
+                return control.enableTorch(on);
+            }
+            if (handling == Handling.SUCCEED) {
+                own.succeed(null);
+            } else if (handling == Handling.FAIL) {
+                own.fail(new IllegalStateException("the torch of this test does not work"));
+            }
+            return own;
+        }
+
+        @Override
+        long controlsRestoreTimeoutMs() {
+            Long forced = controlsRestoreTimeoutMs;
+            return forced != null ? forced : super.controlsRestoreTimeoutMs();
+        }
+
+        @Override
+        long flashChangeTimeoutMs() {
+            Long forced = flashTimeoutMs;
+            return forced != null ? forced : super.flashChangeTimeoutMs();
+        }
+
+        @Override
+        ListenableFuture<Void> setZoomRatio(CameraControl control, float ratio) {
+            Handling handling = zoomHandling;
+            ManualFuture<Void> own = handling == Handling.CAMERA ? null : new ManualFuture<Void>();
+            zoomRequests.add(new ZoomRequest(ratio, own, SystemClock.uptimeMillis()));
+            if (own == null) {
+                return control.setZoomRatio(ratio);
+            }
+            if (handling == Handling.SUCCEED) {
+                own.succeed(null);
+            } else if (handling == Handling.FAIL) {
+                own.fail(new IllegalStateException("the zoom of this test does not work"));
+            }
+            return own;
+        }
+
+        @Override
+        float[] zoomRange(float min, float max) {
+            float[] forced = zoomRangeOverride;
+            return forced != null ? forced : super.zoomRange(min, max);
+        }
+
+        // BEGIN zoom-state seam (not in the first correction's session: left out of the build that shows the regressions failing there)
+        @Override
+        androidx.camera.core.ZoomState zoomState(androidx.camera.core.ZoomState reported) {
+            return zoomStateMissing ? null : reported;
+        }
+
+        // END zoom-state seam
+
+        @Override
+        boolean isFocusMeteringSupported(CameraInfo info, FocusMeteringAction action) {
+            Boolean forced = focusSupportedOverride;
+            return forced != null ? forced : super.isFocusMeteringSupported(info, action);
+        }
+
+        @Override
+        ListenableFuture<FocusMeteringResult> startFocusAndMetering(CameraControl control, FocusMeteringAction action) {
+            focusActions.add(action);
+            if (focusHandling == Handling.FAIL) {
+                ManualFuture<FocusMeteringResult> failed = new ManualFuture<>();
+                failed.fail(new IllegalStateException("the focus of this test does not work"));
+                return failed;
+            }
+            return control.startFocusAndMetering(action);
+        }
+    }
+
+    /** What the rig does with a request the session makes to the camera's controls. */
+    enum Handling {
+        /** The camera gets it. */
+        CAMERA,
+        /** Nobody gets it; the test answers it when it wants to, or never. */
+        HOLD,
+        /** Nobody gets it; it is answered with success at once. */
+        SUCCEED,
+        /** Nobody gets it; it is answered with a failure at once. */
+        FAIL
+    }
+
+    /** A future a test completes by hand. */
+    static final class ManualFuture<T> implements ListenableFuture<T> {
+
+        private final Object lock = new Object();
+        private final List<Runnable> listeners = new ArrayList<>();
+        private final List<Executor> executors = new ArrayList<>();
+        private boolean done;
+        private T value;
+        private Throwable failure;
+
+        void succeed(T result) {
+            complete(result, null);
+        }
+
+        void fail(Throwable why) {
+            complete(null, why);
+        }
+
+        private void complete(T result, Throwable why) {
+            List<Runnable> run;
+            List<Executor> on;
+            synchronized (lock) {
+                if (done) {
+                    return;
+                }
+                done = true;
+                value = result;
+                failure = why;
+                run = new ArrayList<>(listeners);
+                on = new ArrayList<>(executors);
+                listeners.clear();
+                executors.clear();
+                lock.notifyAll();
+            }
+            for (int index = 0; index < run.size(); index++) {
+                on.get(index).execute(run.get(index));
+            }
+        }
+
+        @Override
+        public void addListener(Runnable listener, Executor executor) {
+            synchronized (lock) {
+                if (!done) {
+                    listeners.add(listener);
+                    executors.add(executor);
+                    return;
+                }
+            }
+            executor.execute(listener);
+        }
+
+        @Override
+        public boolean cancel(boolean mayInterruptIfRunning) {
+            return false;
+        }
+
+        @Override
+        public boolean isCancelled() {
+            return false;
+        }
+
+        @Override
+        public boolean isDone() {
+            synchronized (lock) {
+                return done;
+            }
+        }
+
+        @Override
+        public T get() throws InterruptedException, ExecutionException {
+            synchronized (lock) {
+                while (!done) {
+                    lock.wait();
+                }
+                if (failure != null) {
+                    throw new ExecutionException(failure);
+                }
+                return value;
+            }
+        }
+
+        @Override
+        public T get(long timeout, TimeUnit unit) throws InterruptedException, ExecutionException, TimeoutException {
+            long deadline = System.nanoTime() + unit.toNanos(timeout);
+            synchronized (lock) {
+                while (!done) {
+                    long left = deadline - System.nanoTime();
+                    if (left <= 0L) {
+                        throw new TimeoutException();
+                    }
+                    TimeUnit.NANOSECONDS.timedWait(lock, left);
+                }
+                if (failure != null) {
+                    throw new ExecutionException(failure);
+                }
+                return value;
+            }
+        }
+    }
+
+    /** One request for the torch, as the session made it. */
+    static final class TorchRequest {
+
+        final boolean on;
+        /** Null when the camera got the request. */
+        final ManualFuture<Void> answer;
+        final long atMs;
+
+        TorchRequest(boolean on, ManualFuture<Void> answer, long atMs) {
+            this.on = on;
+            this.answer = answer;
+            this.atMs = atMs;
+        }
+
+        @Override
+        public String toString() {
+            return "torch " + (on ? "on" : "off") + (answer == null ? " (camera)" : answer.isDone() ? " (answered)" : " (held)");
+        }
+    }
+
+    /** One request for a zoom ratio, as the session made it. */
+    static final class ZoomRequest {
+
+        final float ratio;
+        /** Null when the camera got the request. */
+        final ManualFuture<Void> answer;
+        final long atMs;
+
+        ZoomRequest(float ratio, ManualFuture<Void> answer, long atMs) {
+            this.ratio = ratio;
+            this.answer = answer;
+            this.atMs = atMs;
+        }
+
+        @Override
+        public String toString() {
+            return "zoom " + ratio + (answer == null ? " (camera)" : answer.isDone() ? " (answered)" : " (held)");
+        }
     }
 
     /** How many captures the tests of this process have asked for so far, in any rig. */
@@ -313,6 +582,28 @@ final class SessionRig implements AutoCloseable {
     private final LinkedBlockingQueue<Report> queue = new LinkedBlockingQueue<>();
     /** The outcomes of samples, apart from everything else: a sample and a capture can be in flight together. */
     final List<Report> sampleReports = Collections.synchronizedList(new ArrayList<Report>());
+    /** The outcomes of {@code setFlashMode}, apart from the others like those of the samples. */
+    final List<Report> flashReports = Collections.synchronizedList(new ArrayList<Report>());
+    final List<Report> hostReports = Collections.synchronizedList(new ArrayList<Report>());
+    private final LinkedBlockingQueue<Report> flashQueue = new LinkedBlockingQueue<>();
+    /** Stands in for the camera's flash unit; null leaves the camera's own answer. */
+    volatile Boolean flashUnitOverride;
+    /** A camera that cannot be asked whether it has a flash unit: the question throws this. Null leaves the answer above. */
+    volatile RuntimeException flashUnitFailure;
+    volatile Handling torchHandling = Handling.CAMERA;
+    final List<TorchRequest> torchRequests = Collections.synchronizedList(new ArrayList<TorchRequest>());
+    volatile Long flashTimeoutMs;
+    /** How long, from its first frame on, a generation is given to bring the torch and the zoom back; null = the session's own 5 s. */
+    volatile Long controlsRestoreTimeoutMs;
+    volatile Handling zoomHandling = Handling.CAMERA;
+    final List<ZoomRequest> zoomRequests = Collections.synchronizedList(new ArrayList<ZoomRequest>());
+    /** Stands in for the zoom range of the lens: {min, max}; null leaves the camera's own. */
+    volatile float[] zoomRangeOverride;
+    /** A camera that gives no zoom state at all. */
+    volatile boolean zoomStateMissing;
+    volatile Boolean focusSupportedOverride;
+    volatile Handling focusHandling = Handling.CAMERA;
+    final List<FocusMeteringAction> focusActions = Collections.synchronizedList(new ArrayList<FocusMeteringAction>());
     private final LinkedBlockingQueue<Report> sampleQueue = new LinkedBlockingQueue<>();
     /** How the detail of a sample begins when its picture was a JPEG and was not kept. */
     static final String JPEG_NOT_KEPT = "a JPEG, not kept: ";
@@ -413,7 +704,7 @@ final class SessionRig implements AutoCloseable {
     /** Creates the session and calls {@code start()}; does not wait for an outcome. */
     void start(final CameraXPreviewSession.Config config) {
         onMain(() -> {
-            session = new CameraXPreviewSession(activity, activity.root(), config, listener, hooks);
+            session = new CameraXPreviewSession(activity, activity.root(), activity.page(), config, listener, hooks);
             startCalledAtMs = SystemClock.uptimeMillis();
             session.start(true);
             startReturnedAtMs = SystemClock.uptimeMillis();
@@ -447,6 +738,279 @@ final class SessionRig implements AutoCloseable {
 
     void resume() {
         onMain(() -> session.onHostResume());
+    }
+
+    // ------------------------------------------------------------------ controls
+
+    void setFlashMode(final String mode) {
+        onMain(() -> session.setFlashMode(mode));
+    }
+
+    /** Sets a flash mode and waits for the outcome of the call. */
+    Report setFlashModeAndAwait(String mode) {
+        setFlashMode(mode);
+        return nextFlash(READY_TIMEOUT_MS);
+    }
+
+    List<String> supportedFlashModes() {
+        return callOnMain(() -> session.supportedFlashModes());
+    }
+
+    boolean setOpacity(final float alpha) {
+        return callOnMain(() -> session.setOpacity(alpha));
+    }
+
+    /** @return where a view is on the screen and how large: {left, top, width, height} */
+    int[] onScreen(final View view) {
+        return callOnMain(() -> {
+            int[] at = new int[2];
+            view.getLocationOnScreen(at);
+            return new int[] { at[0], at[1], view.getWidth(), view.getHeight() };
+        });
+    }
+
+    /**
+     * @return the part of the parent that no system bar and no cutout lies over, on the screen:
+     *         {left, top, right, bottom}. A touch outside it would be a touch on the system's own
+     *         windows, which a test may not make.
+     */
+    @SuppressWarnings("deprecation")
+    int[] safeArea() {
+        return callOnMain(() -> {
+            View root = activity.root();
+            int[] at = new int[2];
+            root.getLocationOnScreen(at);
+            android.view.WindowInsets insets = root.getRootWindowInsets();
+            int left = insets != null ? insets.getSystemWindowInsetLeft() : 0;
+            int top = insets != null ? insets.getSystemWindowInsetTop() : 0;
+            int right = insets != null ? insets.getSystemWindowInsetRight() : 0;
+            int bottom = insets != null ? insets.getSystemWindowInsetBottom() : 0;
+            if (insets != null && android.os.Build.VERSION.SDK_INT >= 28 && insets.getDisplayCutout() != null) {
+                left = Math.max(left, insets.getDisplayCutout().getSafeInsetLeft());
+                top = Math.max(top, insets.getDisplayCutout().getSafeInsetTop());
+                right = Math.max(right, insets.getDisplayCutout().getSafeInsetRight());
+                bottom = Math.max(bottom, insets.getDisplayCutout().getSafeInsetBottom());
+            }
+            return new int[] {
+                Math.max(at[0], left),
+                Math.max(at[1], top),
+                Math.min(at[0] + root.getWidth(), root.getRootView().getWidth() - right),
+                Math.min(at[1] + root.getHeight(), root.getRootView().getHeight() - bottom)
+            };
+        });
+    }
+
+    /** One finger down and up at a point of the screen, the way a user's finger does it. */
+    void tap(float x, float y) {
+        long down = SystemClock.uptimeMillis();
+        inject(oneFinger(down, down, MotionEvent.ACTION_DOWN, x, y));
+        inject(oneFinger(down, down + 50L, MotionEvent.ACTION_UP, x, y));
+        instrumentation.waitForIdleSync();
+    }
+
+    /** One finger down, held for {@code heldMs}, and up at the same point. */
+    void press(float x, float y, long heldMs) {
+        long down = SystemClock.uptimeMillis();
+        inject(oneFinger(down, down, MotionEvent.ACTION_DOWN, x, y));
+        SystemClock.sleep(heldMs);
+        inject(oneFinger(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y));
+        instrumentation.waitForIdleSync();
+    }
+
+    /** One finger down, moved in steps, and up. */
+    void drag(float fromX, float fromY, float toX, float toY, int steps) {
+        long down = SystemClock.uptimeMillis();
+        inject(oneFinger(down, down, MotionEvent.ACTION_DOWN, fromX, fromY));
+        for (int step = 1; step <= steps; step++) {
+            float x = fromX + ((toX - fromX) * step) / steps;
+            float y = fromY + ((toY - fromY) * step) / steps;
+            inject(oneFinger(down, down + 16L * step, MotionEvent.ACTION_MOVE, x, y));
+        }
+        inject(oneFinger(down, down + 16L * (steps + 1), MotionEvent.ACTION_UP, toX, toY));
+        instrumentation.waitForIdleSync();
+    }
+
+    /** One finger down and then a cancellation instead of a lift. */
+    void touchAndCancel(float x, float y) {
+        long down = SystemClock.uptimeMillis();
+        inject(oneFinger(down, down, MotionEvent.ACTION_DOWN, x, y));
+        inject(oneFinger(down, down + 30L, MotionEvent.ACTION_CANCEL, x, y));
+        instrumentation.waitForIdleSync();
+    }
+
+    /**
+     * Two fingers, left and right of a point of the screen, moved apart or together in steps and
+     * lifted one after the other.
+     *
+     * @param fromSpan the distance between the fingers when the second one lands, in pixels
+     * @param toSpan the distance when they lift
+     */
+    void pinch(float centerX, float centerY, float fromSpan, float toSpan, int steps) {
+        long down = SystemClock.uptimeMillis();
+        long time = down;
+        inject(oneFinger(down, time, MotionEvent.ACTION_DOWN, centerX - fromSpan / 2f, centerY));
+        time += 16L;
+        inject(twoFingers(down, time, pointerAction(MotionEvent.ACTION_POINTER_DOWN, 1), centerX, centerY, fromSpan));
+        for (int step = 1; step <= steps; step++) {
+            time += 16L;
+            float span = fromSpan + ((toSpan - fromSpan) * step) / steps;
+            inject(twoFingers(down, time, MotionEvent.ACTION_MOVE, centerX, centerY, span));
+            // Each step in a frame of its own, as a finger's are.
+            SystemClock.sleep(16L);
+        }
+        time += 16L;
+        inject(twoFingers(down, time, pointerAction(MotionEvent.ACTION_POINTER_UP, 1), centerX, centerY, toSpan));
+        time += 16L;
+        inject(oneFinger(down, time, MotionEvent.ACTION_UP, centerX - toSpan / 2f, centerY));
+        instrumentation.waitForIdleSync();
+    }
+
+    /**
+     * One finger lands and stays down.
+     *
+     * @return the time it landed, for {@link #fingerUp}
+     */
+    long fingerDown(float x, float y) {
+        long down = SystemClock.uptimeMillis();
+        inject(oneFinger(down, down, MotionEvent.ACTION_DOWN, x, y));
+        instrumentation.waitForIdleSync();
+        return down;
+    }
+
+    /**
+     * The finger of {@link #fingerDown} lifts.
+     *
+     * @param heldMs how long the event says the finger was down; a tap is judged by this, not by
+     *        how long the test took in between
+     */
+    void fingerUp(long down, long heldMs, float x, float y) {
+        inject(oneFinger(down, down + heldMs, MotionEvent.ACTION_UP, x, y));
+        instrumentation.waitForIdleSync();
+    }
+
+    /** Two fingers that land, move and lift when the test says so, each at a point of its own. */
+    final class TwoFingers {
+
+        private static final long MOVE_INTERVAL_MS = 24L;
+
+        private final long down = SystemClock.uptimeMillis();
+        private long time = down;
+        private float firstX;
+        private float firstY;
+        private float secondX;
+        private float secondY;
+
+        /** The first finger lands, then the second. */
+        TwoFingers land(float x0, float y0, float x1, float y1) {
+            firstX = x0;
+            firstY = y0;
+            secondX = x1;
+            secondY = y1;
+            inject(oneFinger(down, time, MotionEvent.ACTION_DOWN, x0, y0));
+            time += MOVE_INTERVAL_MS;
+            inject(fingersAt(down, time, pointerAction(MotionEvent.ACTION_POINTER_DOWN, 1), x0, y0, x1, y1));
+            instrumentation.waitForIdleSync();
+            return this;
+        }
+
+        /**
+         * Both fingers at new places, in a frame of its own. The system resamples the moves of a
+         * finger on their way to a view - it tells the view a place up to half a step further along
+         * than the one the finger was at - unless they are more than 20 ms apart. These are 24 ms
+         * apart: the view is told the places given here.
+         */
+        TwoFingers moveTo(float x0, float y0, float x1, float y1) {
+            firstX = x0;
+            firstY = y0;
+            secondX = x1;
+            secondY = y1;
+            time += MOVE_INTERVAL_MS;
+            inject(fingersAt(down, time, MotionEvent.ACTION_MOVE, x0, y0, x1, y1));
+            SystemClock.sleep(MOVE_INTERVAL_MS);
+            instrumentation.waitForIdleSync();
+            return this;
+        }
+
+        /** Left and right of a point, {@code span} apart. */
+        TwoFingers landAround(float centerX, float centerY, float span) {
+            return land(centerX - span / 2f, centerY, centerX + span / 2f, centerY);
+        }
+
+        TwoFingers spanTo(float centerX, float centerY, float span) {
+            return moveTo(centerX - span / 2f, centerY, centerX + span / 2f, centerY);
+        }
+
+        /** The second finger lifts, then the first. */
+        void lift() {
+            time += 16L;
+            inject(fingersAt(down, time, pointerAction(MotionEvent.ACTION_POINTER_UP, 1), firstX, firstY, secondX, secondY));
+            time += 16L;
+            inject(oneFinger(down, time, MotionEvent.ACTION_UP, firstX, firstY));
+            instrumentation.waitForIdleSync();
+        }
+    }
+
+    TwoFingers twoFingers() {
+        return new TwoFingers();
+    }
+
+    void pressBack() {
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+        instrumentation.waitForIdleSync();
+    }
+
+    private static int pointerAction(int action, int index) {
+        return action | (index << MotionEvent.ACTION_POINTER_INDEX_SHIFT);
+    }
+
+    private static MotionEvent oneFinger(long downTime, long eventTime, int action, float x, float y) {
+        MotionEvent event = MotionEvent.obtain(downTime, eventTime, action, x, y, 0);
+        event.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+        return event;
+    }
+
+    private static MotionEvent twoFingers(long downTime, long eventTime, int action, float centerX, float centerY, float span) {
+        return fingersAt(downTime, eventTime, action, centerX - span / 2f, centerY, centerX + span / 2f, centerY);
+    }
+
+    private static MotionEvent fingersAt(long downTime, long eventTime, int action, float x0, float y0, float x1, float y1) {
+        MotionEvent.PointerProperties[] properties = new MotionEvent.PointerProperties[2];
+        MotionEvent.PointerCoords[] coordinates = new MotionEvent.PointerCoords[2];
+        for (int index = 0; index < 2; index++) {
+            properties[index] = new MotionEvent.PointerProperties();
+            properties[index].id = index;
+            properties[index].toolType = MotionEvent.TOOL_TYPE_FINGER;
+            coordinates[index] = new MotionEvent.PointerCoords();
+            coordinates[index].x = index == 0 ? x0 : x1;
+            coordinates[index].y = index == 0 ? y0 : y1;
+            coordinates[index].pressure = 1f;
+            coordinates[index].size = 1f;
+        }
+        return MotionEvent.obtain(
+            downTime,
+            eventTime,
+            action,
+            2,
+            properties,
+            coordinates,
+            0,
+            0,
+            1f,
+            1f,
+            0,
+            0,
+            InputDevice.SOURCE_TOUCHSCREEN,
+            0
+        );
+    }
+
+    /** Through the system's input pipeline, into the window: what the window's callback sees is what a finger makes. */
+    private void inject(MotionEvent event) {
+        try {
+            instrumentation.sendPointerSync(event);
+        } finally {
+            event.recycle();
+        }
     }
 
     /** @return the gate's rejection, or null when the flip was started */
@@ -540,6 +1104,79 @@ final class SessionRig implements AutoCloseable {
         Report report = new Report(type, detail, SystemClock.uptimeMillis(), current != null && current.isPreviewReady());
         reports.add(report);
         queue.add(report);
+    }
+
+    /** {@code previewFailed} and {@code previewRecovered}: what the session told its listener about the host. Not an outcome of a call. */
+    private void hostReport(String type, CameraXPreviewSession source) {
+        CameraXPreviewSession current = session;
+        hostReports.add(
+            new Report(
+                type,
+                (source == current ? "the attached session" : "another session") + ", after " + reports.size() + " call outcome(s)",
+                SystemClock.uptimeMillis(),
+                current != null && current.isPreviewReady()
+            )
+        );
+    }
+
+    /** The last torch request the camera was given, or null. */
+    TorchRequest lastTorchRequest() {
+        synchronized (torchRequests) {
+            return torchRequests.isEmpty() ? null : torchRequests.get(torchRequests.size() - 1);
+        }
+    }
+
+    /** @return how many reports of {@code type} the listener has had about the host */
+    int hostReports(String type) {
+        int count = 0;
+        synchronized (hostReports) {
+            for (Report report : hostReports) {
+                if (report.type.equals(type)) {
+                    count++;
+                }
+            }
+        }
+        return count;
+    }
+
+    private void flashReport(String type, String detail) {
+        CameraXPreviewSession current = session;
+        Report report = new Report(type, detail, SystemClock.uptimeMillis(), current != null && current.isPreviewReady());
+        flashReports.add(report);
+        flashQueue.add(report);
+    }
+
+    Report nextFlash(long timeoutMs) {
+        try {
+            Report report = flashQueue.poll(timeoutMs, TimeUnit.MILLISECONDS);
+            if (report == null) {
+                fail(
+                    "the session reported no flash mode outcome within " +
+                        timeoutMs +
+                        " ms; torch requests " +
+                        torchRequests +
+                        "\n" +
+                        timeline()
+                );
+            }
+            return report;
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(exception);
+        }
+    }
+
+    /** Fails when the session reports a flash mode outcome within {@code quietMs}. */
+    void assertNoFlashOutcomeWithin(long quietMs) {
+        try {
+            Report report = flashQueue.poll(quietMs, TimeUnit.MILLISECONDS);
+            if (report != null) {
+                fail("an unexpected flash mode outcome: " + report + "\n" + timeline());
+            }
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(exception);
+        }
     }
 
     private void sampleReport(String type, String detail) {

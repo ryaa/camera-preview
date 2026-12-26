@@ -1,14 +1,52 @@
 // Checks that only make sense for the CameraX backend of the Android plugin: the size, quality,
 // metadata and rotation contracts of still capture, what a sample is and how fast it comes, what a
 // capture that asks for more pixels than the still stream holds does, readiness at the moment
-// start() resolves, the preview stream that was selected, and a burst with memory samples.
+// start() resolves, the preview stream that was selected, a burst with memory samples, and the
+// controls of a running preview: flash modes, opacity, pinch and tap by real touches, what a
+// session does to the orientation and the background of the activity that hosts it - also a session
+// whose start failed - and that a stop() with nothing running leaves that activity alone.
 //
 //   adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 //   node e2e/android-camerax.mjs [--out <dir>] [--only size-default,burst] [--skip rotation]
 //                                [--port 9222] [--burst 30] [--sample-seconds 60] [--label <text>]
 //                                [--require-scene]
+//                                [--host-owned orientation=<NAME>,background=<r>,<g>,<b>]
 //
-// The device is chosen like plain adb does (ANDROID_SERIAL, or the only one connected).
+// The device. It is chosen once, before anything else is done - ANDROID_SERIAL, or the only device
+// adb lists - and every adb command of the run names it from then on (`adb -s <serial>`,
+// lib/adb.mjs pinDevice): when that device goes away in the middle of a run, its commands fail and
+// the run says so; no other device that happens to be connected is ever used in its place. And it
+// has to be a verified test emulator (lib/target.mjs): this run starts and stops the app, writes
+// settings, sends touches and injects a fault, and does none of that to a phone or to a device
+// whose properties it cannot read. Such a device ends the run with exit code 2 before it is touched.
+//
+// The instance. The run is pinned to one boot of that emulator, told by its boot id, and one guard
+// in lib/adb.mjs stands in front of every adb command from then on: a command runs only on that
+// instance, and an answer is taken only from it. An emulator that stops answering, another one
+// that answers under the same serial (started on the same port), or one that does not say which
+// boot it is, ends the run where it is found - before the next command, whether that would have
+// read or written, in the set-up, in a case, in a wait and in the recovery after a failed case
+// alike. The run then prints "the run stops here", asks nothing more of whatever answers, and ends
+// with exit code 1. What it changed is put back only when the instance it changed is positively
+// there again; otherwise that is reported as not put back. An app that dies on the same instance
+// is no such thing: it is started again and the remaining cases run.
+//
+// What the run changes about the device, and how it is put back. Every run writes the two rotation
+// settings; both are read first, and a run that cannot read one of them (as a value, or as the
+// "null" of a setting that does not exist) ends with exit code 2 before it has written anything
+// (lib/rotation.mjs). The case host-state also has the system refuse the camera to the app (the
+// CAMERA app-op of its uid), to make a start fail for real (lib/camera-refusal.mjs). Each of these
+// is registered with one clean-up registry BEFORE it is changed (lib/cleanup.mjs) and put back
+// exactly - at the end of the check, at the end of the run, when the run fails, and when it is
+// interrupted (SIGINT, exit code 130) or told to stop (SIGTERM, 143) - on the device it was read
+// from and on no other. What was put back is read again; anything that is not as it was is printed
+// when it happens, fails the run as the check cleanup/restored, and is printed again when a signal
+// ends the run before its report.
+//
+// --host-owned is for the case redundant-stop and a host activity that sets an orientation request
+// and a WebView background of its own (a test variant of the example app): the values measured
+// before the stop() then have to be those, so that a stop() which wrongly puts the host back to
+// the defaults is seen. Without it the case says what it cannot show.
 //
 // This run complements android-baseline.mjs and does not replace it: that run compares the backend
 // with the recorded Camera1 behaviour, this one asserts what the new backend promises. It never reads
@@ -36,18 +74,26 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import * as device from './lib/adb.mjs';
+import { isTargetLost } from './lib/adb.mjs';
 import { waitForBackdrop } from './lib/backdrop.mjs';
+import { refuseCamera, verifyTestEmulator } from './lib/camera-refusal.mjs';
+import { createCleanup } from './lib/cleanup.mjs';
+import { alphaFromMeans, alphaFromPixels, colorDistance, meanColor, pixelDifference, shareMatching } from './lib/blend.mjs';
 import { connect } from './lib/cdp.mjs';
 import { attachHarness } from './lib/harness-client.mjs';
+import { judgeFailedStart, judgeRecovery, judgeRedundantStop, parseHostOwned } from './lib/host-contract.mjs';
 import { extensionFor, inspectImage } from './lib/image-info.mjs';
 import { jpegDetails } from './lib/jpeg-details.mjs';
 import { classifyFraming, loadExceptions, overflowOf } from './lib/framing.mjs';
 import { compareMarks, compareWithControls, findMarks, marksInPart, mirrored, oriented, withoutExif } from './lib/landmarks.mjs';
+import { coarse, middlePart, unlikeness } from './lib/likeness.mjs';
 import { boundingBox, colorVariety, cropImage, decodePng, encodePng, isColor, isNotColor } from './lib/png.mjs';
 import { createReport } from './lib/report.mjs';
-import { rememberRotation, restoreOnSignals } from './lib/rotation.mjs';
+import { rememberRotation, restoreRotationVerified } from './lib/rotation.mjs';
 import { expectedForOversizeRequest, parseSizes } from './lib/still-streams.mjs';
+import { pinTestEmulator } from './lib/target.mjs';
+import { createTouch } from './lib/touch.mjs';
+import { FIXED_RANGE_EPSILON, classifyZoomReading, createLensLedger, judgePinchPair, parsePinchEnd, pinchInput, pinchPlan, unreadableStillStreams, zoomCheckPlan } from './lib/zoom-reading.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const argv = process.argv.slice(2);
@@ -66,12 +112,35 @@ const burstLength = Number(option('burst', '30'));
 const sampleSeconds = Number(option('sample-seconds', '60'));
 const label = option('label', '');
 const requireScene = argv.includes('--require-scene');
+/** What the host activity sets for itself (a test variant of the example app); null for the app as it is. */
+let hostOwned = null;
+try {
+  hostOwned = parseHostOwned(option('host-owned'));
+} catch (error) {
+  // Before anything is asked of the device.
+  console.error(`android-camerax: ${error.message}`);
+  process.exit(2);
+}
+/**
+ * The one device of this run: chosen and verified here, before anything is asked of it that could
+ * change it. `device` is the adb wrapper pinned to it - there is no other way to adb in this file.
+ */
+let target;
+try {
+  target = pinTestEmulator();
+} catch (error) {
+  console.error(`android-camerax: ${error.message}`);
+  process.exit(2);
+}
+const { device } = target;
+/** What the run verified about the device, for the checks that depend on what it is. */
+const VERIFIED = { verifiedEmulator: target.emulator.verified };
 const { sleep } = device;
 
 const MAGENTA = [255, 0, 255];
 const MAGENTA_CSS = 'rgb(255, 0, 255)';
 const LOG_TAG = 'CameraXPreviewSession';
-const BACKEND_MARKER = 'backend=camerax stage=3a';
+const BACKEND_MARKER = 'backend=camerax stage=3b';
 /** The ceiling of a capture without usable size arguments: strictly fewer pixels than this. */
 const DEFAULT_PIXEL_BUDGET = 2048 * 1024;
 const QUALITY_MESSAGE = 'quality must be between 0 and 100';
@@ -86,9 +155,22 @@ const fileSafe = (name) => name.replace(/[^A-Za-z0-9._-]+/g, '_');
 /** The recorded cases in which a photo shows more than the preview on screen; see lib/framing.mjs. */
 const framingExceptions = loadExceptions(join(here, 'expected-changes', 'android-camerax-framing-exceptions.json'));
 
+/**
+ * Everything the run changes about the device is registered here before it is changed, and put back
+ * from here: at the end of a check, at the end of the run and when a signal ends it (lib/cleanup.mjs).
+ */
+const cleanup = createCleanup();
+
 mkdirSync(outDir, { recursive: true });
 const report = createReport({ kind: 'android-camerax', title: `Example app — Android CameraX backend checks${label ? ` (${label})` : ''}` });
-const info = device.deviceInfo();
+let info;
+try {
+  info = device.deviceInfo();
+} catch (error) {
+  // Nothing has been written to the device yet.
+  console.error(`android-camerax: ${error.message}`);
+  process.exit(2);
+}
 const deviceKey = `api${info.sdk}-${info.widthPx}x${info.heightPx}-${info.densityDpi}dpi`;
 const measurements = {};
 
@@ -108,6 +190,9 @@ let frame;
 async function attach() {
   await device.forwardWebView(appId, port);
   page = await connect(port, { urlPattern: /localhost/ });
+  // The connection goes through the forwarded port to whatever answers as the serial, without
+  // passing adb again. Before the page behind it is asked or told anything: still the instance?
+  device.verifyInstance();
   harness = await attachHarness(page);
   await harness.setPolling(false);
   await harness.setAutoStop(false);
@@ -471,6 +556,184 @@ function memory() {
     graphicsKb: number(/Graphics:\s+(\d+)/),
     totalPssKb: number(/TOTAL PSS:\s+(\d+)/) ?? number(/TOTAL:\s+(\d+)/),
   };
+}
+
+// ------------------------------------------------------------------ controls: log marks, touches, pixels
+
+let marks = 0;
+/** Writes a line of its own to the device log; what the backend logs afterwards comes after it. */
+function logMark() {
+  const mark = `runner-mark-${process.pid}-${++marks}`;
+  device.shell(`log -t ${LOG_TAG} ${mark}`);
+  return mark;
+}
+
+/**
+ * The backend's lines since a mark, oldest first. A mark that is no longer in the device log is an
+ * error: "nothing was logged since" must never be read from a log that has lost its beginning.
+ */
+function logSince(mark, pattern = /./) {
+  const log = backendLog();
+  const at = log.findLastIndex((line) => line.includes(mark));
+  if (at < 0) {
+    throw new Error(`the log mark ${mark} is gone from the device log; what was logged after it cannot be told`);
+  }
+  return log.slice(at + 1).filter((line) => pattern.test(line));
+}
+
+/** Waits for a line after the mark; null when the backend has not logged one within the time. */
+async function awaitLog(mark, pattern, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const line = logSince(mark, pattern).at(-1);
+    if (line || Date.now() > deadline) {
+      return line ?? null;
+    }
+    await sleep(150);
+  }
+}
+
+// Whether the device is an emulator is the fact the run verified at its start, not a second reading.
+const touch = createTouch(device, { width: info.widthPx, height: info.heightPx }, { emulator: target.emulator.verified });
+/** The zoom range each lens was measured with, so that two measurements that contradict each other are seen. */
+const lensLedger = createLensLedger();
+/**
+ * What one pinch INSIDE the preview of a session with enableZoom told the run: every line it
+ * logged is judged, and the verdict is entered in the history of the lens. Every such pinch of the
+ * run goes through here - the outward pinch and the pinch back in front of the page and behind it,
+ * the one zoom-kept starts from, and the one before a large request - so that a lens which zoomed
+ * in one of them and is "fixed" in another is seen, whichever came first.
+ *
+ * @param {string} where which pinch, for the message when two of them contradict each other
+ * @param {{ kind: string, reason: string|null }} input pinchInput(): whether a pinch can be sent
+ * @param {object|null} box the preview rectangle the pinch was aimed at
+ * @param {{ pinch: Array<object|null> }|null} observed what gesture() read; null when no pinch was sent
+ */
+const readPinch = (where, input, box, observed) => lensLedger.note('rear', where, classifyZoomReading({ input, box, readings: observed?.pinch ?? null }));
+/** A point of the page, in CSS pixels, as a point of the display. */
+const pagePoint = (x, y) => ({ x: frame.box.left + x * environment.devicePixelRatio, y: frame.box.top + y * environment.devicePixelRatio });
+/** A point of a rectangle measured in a screenshot, by fractions of its width and height. */
+const inBox = (box, fx, fy) => ({ x: box.left + box.width * fx, y: box.top + box.height * fy });
+
+function focusRequest(line) {
+  const match = / focus g(\d+) at view (-?\d+),(-?\d+) of (\d+)x(\d+) (requested|not requested)/.exec(line ?? '');
+  return match ? { generation: Number(match[1]), x: Number(match[2]), y: Number(match[3]), width: Number(match[4]), height: Number(match[5]), requested: match[6] === 'requested' } : null;
+}
+
+/** One gesture, and what the backend logged because of it. */
+async function gesture(act, { settleMs = 900 } = {}) {
+  const mark = logMark();
+  await act();
+  await sleep(settleMs);
+  const lines = logSince(mark);
+  return {
+    focus: lines.filter((line) => / focus g\d+ at view /.test(line)).map(focusRequest),
+    focusAnswers: lines.filter((line) => / focus g\d+ (completed|not completed)/.test(line)).map((line) => line.replace(/^.* focus g\d+ /, '')),
+    // Read by lib/zoom-reading.mjs: a line whose numbers cannot be used is kept and marked, not dropped.
+    pinch: lines.filter((line) => / pinch ended on /.test(line)).map(parsePinchEnd),
+    zoomRequests: lines.filter((line) => / zoom g\d+ pinch ratio=/.test(line)).length,
+  };
+}
+
+const tapAt = (point) => gesture(() => touch.tap(point.x, point.y));
+const pinchAt = (center, fromSpan, toSpan) => gesture(() => touch.pinch({ center, fromSpan, toSpan, steps: 8 }), { settleMs: 1200 });
+/** Whether a focus request was logged for the point of the rectangle that was tapped, within 4 px. */
+const focusedAt = (requests, box, fx, fy) =>
+  requests.length === 1 &&
+  Math.abs(requests[0].x - box.width * fx) <= 4 &&
+  Math.abs(requests[0].y - box.height * fy) <= 4 &&
+  Math.abs(requests[0].width - box.width) <= 2 &&
+  Math.abs(requests[0].height - box.height) <= 2;
+
+/**
+ * A panel of the page's own making for the touch cases: a button, a text field and enough content
+ * to scroll, at a fixed place given in CSS pixels. It is ordinary HTML in the app's WebView; what a
+ * real touch does to it is what it would do to any page.
+ */
+async function installProbe(rect) {
+  await page.evaluate(`(() => {
+    document.getElementById('cph-touch-probe')?.remove();
+    const probe = document.createElement('div');
+    probe.id = 'cph-touch-probe';
+    probe.style.cssText = 'position:fixed;left:${rect.left}px;top:${rect.top}px;width:${rect.width}px;height:${rect.height}px;z-index:2147483647;overflow-y:auto;background:rgba(255,255,255,0.88);touch-action:pan-y;box-sizing:border-box';
+    probe.innerHTML = '<button id="cph-probe-button" type="button" style="display:block;width:100%;height:56px">probe button</button>' +
+      '<input id="cph-probe-input" type="text" style="display:block;width:100%;height:48px;box-sizing:border-box">' +
+      '<div style="height:1600px"></div>';
+    document.body.appendChild(probe);
+    if (!window.__cphProbe) {
+      window.__cphProbe = { clicks: 0, pageClicks: [] };
+      document.addEventListener('click', (event) => window.__cphProbe.pageClicks.push({ x: Math.round(event.clientX), y: Math.round(event.clientY) }), true);
+    }
+    window.__cphProbe.clicks = 0;
+    window.__cphProbe.pageClicks.length = 0;
+    probe.querySelector('button').addEventListener('click', () => { window.__cphProbe.clicks += 1; });
+  })()`);
+  await sleep(300);
+}
+
+const probeState = () =>
+  page.evaluate(`(() => {
+    const probe = document.getElementById('cph-touch-probe');
+    if (!probe) {
+      return null;
+    }
+    const input = probe.querySelector('input');
+    return { clicks: window.__cphProbe.clicks, pageClicks: window.__cphProbe.pageClicks.slice(), scrollTop: Math.round(probe.scrollTop), inputFocused: document.activeElement === input, value: input.value, documentHasFocus: document.hasFocus() };
+  })()`);
+
+async function removeProbe() {
+  await page.evaluate(`(() => { document.activeElement?.blur?.(); document.getElementById('cph-touch-probe')?.remove(); })()`);
+  await sleep(500);
+}
+
+/** The middle of an element of the page, as a point of the display; null when there is none. */
+async function elementPoint(selector, { fx = 0.5, fy = 0.5 } = {}) {
+  const at = await page.evaluate(`(() => {
+    const element = document.querySelector(${JSON.stringify(selector)});
+    if (!element) {
+      return null;
+    }
+    const r = element.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 ? { x: r.left + r.width * ${fx}, y: r.top + r.height * ${fy} } : null;
+  })()`);
+  return at && pagePoint(at.x, at.y);
+}
+
+const insideBox = (box, point) => point.x >= box.left && point.x <= box.right && point.y >= box.top && point.y <= box.bottom;
+
+/** A plugin call made straight through the bridge: for arguments the app's own form would never send. */
+const rawCall = (method, args) =>
+  page.evaluate(
+    `(async () => {
+      const call = window.Capacitor.nativePromise('CameraPreview', ${JSON.stringify(method)}, ${JSON.stringify(args)});
+      const unsettled = new Promise((resolve) => setTimeout(() => resolve({ outcome: 'unsettled' }), 5000));
+      return Promise.race([call.then(() => ({ outcome: 'resolved' }), (error) => ({ outcome: 'rejected', error: String(error?.message ?? error) })), unsettled]);
+    })()`,
+    { timeoutMs: 10_000 },
+  );
+
+/** The orientation the activity on top asks for, as the system reports it; null when it does not say. */
+const requestedOrientation = () => /mCurrentAppOrientation=(\w+)/.exec(device.tryShell('dumpsys activity activities | grep -m1 mCurrentAppOrientation'))?.[1] ?? null;
+
+/**
+ * The WebView's own background: what a screenshot shows when the page is transparent and nothing is
+ * behind it. The rows the system draws on - the status bar's clock and icons, the gesture handle -
+ * are left out of the colour and of the count of distinct colours alike: they are not the WebView's,
+ * and a sample on the edge of a clock digit made a white page count three colours instead of two.
+ */
+async function webViewBackground(name) {
+  const image = await screenshot(name);
+  return { color: meanColor(image, frame.box, { inset: 4, skipRows: frame.rows, step: 8 }).color.map(Math.round), distinctColours: colorVariety(image, frame.box, 24, { skipRows: frame.rows }) };
+}
+
+/** Leaves the app by HOME and comes back; resolves when the preview is ready again (or not, after 6 s). */
+async function leaveAndReturn() {
+  device.shell('input keyevent KEYCODE_HOME');
+  await sleep(1500);
+  device.launch(appId);
+  const samples = await harness.sampleReadiness(24, 250);
+  await sleep(300);
+  return samples.some((sample) => sample.value === true);
 }
 
 // ------------------------------------------------------------------ cases
@@ -1629,13 +1892,1185 @@ defineCase('burst', `${burstLength} captures in a row with the footer options, i
   t.note(`burst timings and memory (reported; only the checks above are judged): ${JSON.stringify(measurements.burst)}`);
 });
 
+// ------------------------------------------------------------------ cases: flash, opacity, gestures, host state
+
+const NOT_RUNNING = 'Camera is not running';
+const sameJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const brief = (record) => record.error ?? record.outcome;
+/** Whether the lens of the session that started after `mark` has a flash unit, as the session logged it. */
+const flashBound = (mark) => fields(logSince(mark, / flash bound g\d+ /).at(-1));
+
+defineCase('flash', 'Flash modes on each lens: the list, every mode, wrong values, a flip, a new session and a pause (D6)', async (t) => {
+  const MODES = ['off', 'auto', 'on', 'torch'];
+  const table = [];
+
+  const idle = { query: await harness.call('getSupportedFlashModes'), set: await harness.call('setFlashMode', { flashMode: 'off' }) };
+  t.check({
+    id: 'not-running',
+    title: `Without a preview getSupportedFlashModes() and setFlashMode() reject with "${NOT_RUNNING}"`,
+    pass: idle.query.outcome === 'rejected' && idle.query.error === NOT_RUNNING && idle.set.outcome === 'rejected' && idle.set.error === NOT_RUNNING,
+    actual: { getSupportedFlashModes: brief(idle.query), setFlashMode: brief(idle.set) },
+  });
+
+  const units = {};
+  for (const position of ['rear', 'front']) {
+    const startMark = logMark();
+    await t.start({ position, ...FULL });
+    const bound = flashBound(startMark);
+    const unit = bound.flashUnit === 'true';
+    units[position] = unit;
+    const query = await harness.call('getSupportedFlashModes');
+    const reported = query.result?.result ?? null;
+    t.check({
+      id: `${position}/reported`,
+      title: `${position}: getSupportedFlashModes() resolves with off, auto, on, torch when the lens has a flash unit and with an empty list when it has none; the session begins with the flash off`,
+      pass: query.outcome === 'resolved' && sameJson(reported, unit ? MODES : []) && bound.mode === 'off' && bound.lens === position,
+      actual: { reported: query.error ?? reported, logged: bound },
+    });
+
+    // Each mode, and a picture taken in it. The still modes first, the torch after them, then off -
+    // so that the torch is switched on from a still mode and off again.
+    const rows = {};
+    for (const mode of ['auto', 'on', 'torch', 'off']) {
+      const mark = logMark();
+      const set = await harness.call('setFlashMode', { flashMode: mode });
+      const logged = fields(logSince(mark, / flash set g\d+ /).at(-1)).mode ?? null;
+      const capture = await t.call(`${position}-${mode}`, 'capture', {});
+      rows[mode] = { outcome: set.outcome, error: set.error ?? null, ms: set.durationMs, logged, picture: capture.record.error ?? capture.image?.format ?? capture.record.outcome, pictureFlash: captureLine().flash ?? null };
+    }
+    t.check({
+      id: `${position}/modes`,
+      title: unit
+        ? `${position}: setFlashMode() resolves for each of the four modes, and the session logs the mode as set`
+        : `${position}: the lens has no flash unit - setFlashMode() rejects each mode with "Flash mode not recognised: <mode>" and sets nothing`,
+      pass: MODES.every((mode) =>
+        unit ? rows[mode].outcome === 'resolved' && rows[mode].logged === mode : rows[mode].outcome === 'rejected' && rows[mode].error === `Flash mode not recognised: ${mode}` && rows[mode].logged === null,
+      ),
+      actual: rows,
+    });
+    t.check({
+      id: `${position}/pictures`,
+      title: `${position}: a capture resolves with a JPEG in every mode and is logged with the mode in force (${unit ? 'the one just set' : 'off'}); that the flash fired or the torch was lit is not shown by this`,
+      pass: MODES.every((mode) => rows[mode].picture === 'jpeg' && rows[mode].pictureFlash === (unit ? mode : 'off')),
+      actual: Object.fromEntries(MODES.map((mode) => [mode, { picture: rows[mode].picture, flash: rows[mode].pictureFlash }])),
+    });
+
+    // Values that are no mode. With a flash unit a mode is set first: it must still be in force afterwards.
+    if (unit) {
+      await harness.call('setFlashMode', { flashMode: 'on' });
+    }
+    const wrong = {
+      strobe: await harness.call('setFlashMode', { flashMode: 'strobe' }),
+      'red-eye': await harness.call('setFlashMode', { flashMode: 'red-eye' }),
+      Torch: await harness.call('setFlashMode', { flashMode: 'Torch' }),
+      empty: await harness.call('setFlashMode', { flashMode: '' }),
+      missing: await rawCall('setFlashMode', {}),
+      number: await rawCall('setFlashMode', { flashMode: 1 }),
+    };
+    const afterWrong = await t.call(`${position}-after-wrong-values`, 'capture', {});
+    const flashAfterWrong = captureLine().flash ?? null;
+    t.check({
+      id: `${position}/wrong-values`,
+      title: `${position}: a value that is no mode rejects with "Flash mode not recognised: <value>", a missing or empty one with "flashMode required parameter is missing", and the mode in force stays (${unit ? 'on' : 'off'})`,
+      pass:
+        ['strobe', 'red-eye', 'Torch'].every((value) => wrong[value].outcome === 'rejected' && wrong[value].error === `Flash mode not recognised: ${value}`) &&
+        ['empty', 'missing'].every((value) => wrong[value].outcome === 'rejected' && wrong[value].error === 'flashMode required parameter is missing') &&
+        wrong.number.outcome === 'rejected' &&
+        afterWrong.record.outcome === 'resolved' &&
+        flashAfterWrong === (unit ? 'on' : 'off'),
+      actual: { ...Object.fromEntries(Object.entries(wrong).map(([value, record]) => [value, brief(record)])), pictureAfterwards: afterWrong.record.error ?? afterWrong.record.outcome, flashAfterwards: flashAfterWrong },
+    });
+
+    // Two changes issued in one turn of the page. Which of them the camera sees first is decided
+    // on the device; what must hold is that both settle and that the picture afterwards is logged
+    // with a mode one of them asked for. The order itself is shown by the instrumented tests.
+    if (unit) {
+      const both = await page.evaluate(
+        `(async () => {
+          const harness = window.__cameraPreviewHarness;
+          const first = harness.call('setFlashMode', { flashMode: 'torch' });
+          const second = harness.call('setFlashMode', { flashMode: 'auto' });
+          return { first: await first, second: await second };
+        })()`,
+        { timeoutMs: 30_000 },
+      );
+      const afterBoth = await t.call(`${position}-after-two-changes`, 'capture', {});
+      const flashAfterBoth = captureLine().flash ?? null;
+      const secondOutcome = both.second.outcome === 'resolved' ? 'resolved' : both.second.error;
+      t.check({
+        id: `${position}/two-changes-at-once`,
+        title: `${position}: torch and then auto asked for in one turn - both calls settle (the second resolves, or rejects with "A flash mode change is already in progress"), and the next picture is logged with the mode that was accepted last`,
+        pass:
+          both.first.outcome === 'resolved' &&
+          (secondOutcome === 'resolved' || secondOutcome === 'A flash mode change is already in progress') &&
+          afterBoth.record.outcome === 'resolved' &&
+          flashAfterBoth === (secondOutcome === 'resolved' ? 'auto' : 'torch'),
+        actual: { torch: brief(both.first), auto: brief(both.second), flashOfTheNextPicture: flashAfterBoth },
+      });
+      await harness.call('setFlashMode', { flashMode: 'off' });
+    }
+    table.push({ position, flashUnit: unit, reported, modes: rows });
+    await t.stop();
+  }
+
+  // A flip: the list is the new lens's, and the mode starts again at off.
+  const flipMark = logMark();
+  await t.start({ position: 'rear', ...FULL });
+  if (units.rear) {
+    await harness.call('setFlashMode', { flashMode: 'on' });
+  }
+  const beforeFlip = (await harness.call('getSupportedFlashModes')).result?.result ?? null;
+  const flip = await harness.call('flip');
+  const boundAfterFlip = fields(logSince(flipMark, / flash bound g\d+ .* lens=front/).at(-1));
+  const afterFlip = (await harness.call('getSupportedFlashModes')).result?.result ?? null;
+  const flipped = await t.call('after-flip', 'capture', {});
+  const flashAfterFlip = captureLine().flash ?? null;
+  t.check({
+    id: 'flip',
+    title: 'flip(): the list is asked of the new lens, and the flash mode is off again whatever it was before',
+    pass: flip.outcome === 'resolved' && sameJson(beforeFlip, units.rear ? MODES : []) && sameJson(afterFlip, units.front ? MODES : []) && boundAfterFlip.mode === 'off' && flipped.record.outcome === 'resolved' && flashAfterFlip === 'off',
+    actual: { flip: brief(flip), rearBefore: beforeFlip, setBeforeTheFlip: units.rear ? 'on' : 'nothing (no flash unit)', frontAfter: afterFlip, logged: boundAfterFlip, flashOfTheNextPicture: flashAfterFlip },
+  });
+  await t.stop();
+
+  // A new session starts at off, whatever the one before ended with.
+  await t.start({ position: 'rear', ...FULL });
+  const leftBehind = units.rear ? await harness.call('setFlashMode', { flashMode: 'auto' }) : null;
+  await t.stop();
+  const againMark = logMark();
+  await t.start({ position: 'rear', ...FULL });
+  const boundAgain = flashBound(againMark);
+  const first = await t.call('new-session', 'capture', {});
+  const title = 'A new session begins with the flash off, whatever the session before it was left with';
+  if (units.rear) {
+    t.check({ id: 'new-session', title, pass: leftBehind.outcome === 'resolved' && boundAgain.mode === 'off' && captureLine().flash === 'off' && first.record.outcome === 'resolved', actual: { leftWith: brief(leftBehind), logged: boundAgain, flashOfTheFirstPicture: captureLine().flash ?? null } });
+  } else {
+    t.skip({ id: 'new-session', title, reason: 'the rear lens of this device has no flash unit, so no mode other than off can be left behind; shown by the instrumented test fl02 on a seam and to be confirmed on a phone' });
+  }
+
+  // Away and back. A still mode and the torch are the session's: they are in force again after a
+  // resume, the torch through a new request to the camera.
+  const pauseTitle = 'HOME and back: the flash mode is still the session\'s - a still mode is bound again, the torch is asked for again and answered';
+  if (units.rear) {
+    const still = await harness.call('setFlashMode', { flashMode: 'on' });
+    const stillMark = logMark();
+    const readyAfterStill = await leaveAndReturn();
+    const boundAfterStill = flashBound(stillMark);
+    const torch = await harness.call('setFlashMode', { flashMode: 'torch' });
+    const torchMark = logMark();
+    const readyAfterTorch = await leaveAndReturn();
+    const released = logSince(torchMark, / torch released on g\d+/).length;
+    const restored = await awaitLog(torchMark, / torch restored on g\d+/);
+    const picture = await t.call('after-resume', 'capture', {});
+    const off = await harness.call('setFlashMode', { flashMode: 'off' });
+    t.check({
+      id: 'pause-resume',
+      title: pauseTitle,
+      pass: still.outcome === 'resolved' && readyAfterStill && boundAfterStill.mode === 'on' && torch.outcome === 'resolved' && readyAfterTorch && released >= 1 && restored !== null && picture.record.outcome === 'resolved' && captureLine().flash === 'torch' && off.outcome === 'resolved',
+      actual: { on: brief(still), boundAfterResume: boundAfterStill, torch: brief(torch), torchReleasedOnPause: released, torchRestored: restored?.replace(/^.*: /, '') ?? null, flashOfThePictureAfterwards: captureLine().flash ?? null, off: brief(off) },
+    });
+  } else {
+    t.skip({ id: 'pause-resume', title: pauseTitle, reason: 'the rear lens of this device has no flash unit; shown by the instrumented tests fl02 (still modes) and fl03 (torch, on a camera that has one)' });
+  }
+  await t.stop();
+  measurements.flash = table;
+  t.note(`flash per lens (reported; the checks above are judged): ${JSON.stringify(table)}`);
+});
+
+defineCase('opacity', 'setOpacity(): settlement and the alpha on screen, in front of and behind the page, with and without enableOpacity (C1)', async (t) => {
+  // A rectangle with a margin on every side, so that the page around the preview is in the picture too.
+  const RECT = { x: 40, y: 120, width: 240, height: 320 };
+  const skipRows = frame.rows;
+  const magenta = isColor(MAGENTA, 24);
+  const table = [];
+
+  const idle = await harness.call('setOpacity', { opacity: 0.5 });
+  t.check({ id: 'not-running', title: `Without a preview setOpacity() rejects with "${NOT_RUNNING}"`, pass: idle.outcome === 'rejected' && idle.error === NOT_RUNNING, actual: brief(idle) });
+
+  /** setOpacity() through the app, with what the session logged for it. */
+  const set = async (value) => {
+    const mark = logMark();
+    const record = await harness.call('setOpacity', { opacity: value });
+    const line = logSince(mark, / opacity alpha=/).at(-1) ?? null;
+    return { outcome: record.outcome, error: record.error ?? null, ms: record.durationMs, applied: line ? Number(/alpha=(-?[\d.]+)/.exec(line)[1]) : null };
+  };
+  /** The mean colour of a decoded JPEG, for "this picture is not dimmed". */
+  const pictureMean = async (capture) => (capture.bytes ? meanColor(await decodeJpeg(capture.bytes), { left: 0, top: 0, width: capture.image.encodedWidth, height: capture.image.encodedHeight }, { step: 8 }).color : null);
+  /** The share of the WebView outside the preview rectangle that shows the page's one colour at full strength. */
+  const pageShare = (image, box) =>
+    shareMatching({ width: image.width, height: image.height, at: (x, y) => (box && x >= box.left - 2 && x <= box.right + 2 && y >= box.top - 2 && y <= box.bottom + 2 ? MAGENTA : image.at(x, y)) }, frame.box, magenta, { skipRows, inset: 2 });
+
+  for (const position of ['rear', 'front']) {
+    for (const enableOpacity of [true, false]) {
+      let box = null;
+      let rectangleInFront = null;
+      for (const toBack of [false, true]) {
+        const name = `${position}-${toBack ? 'behind' : 'in-front'}-${enableOpacity ? 'enabled' : 'not-enabled'}`;
+        const startMark = logMark();
+        await t.start({ position, toBack, ...RECT, ...(enableOpacity ? { enableOpacity: true } : {}) });
+        const created = fields(logSince(startMark, / session created /).at(-1));
+        // In front of the page the page behind the preview is one colour; behind the page the page is made transparent.
+        const shoot = (step) => screenshot(`opacity-${name}-${step}`, toBack ? {} : { backdrop: MAGENTA_CSS });
+        let first;
+        if (toBack) {
+          first = await shoot('initial');
+        } else {
+          box = await measurePreview(`opacity-${name}-initial`);
+          rectangleInFront = boundLine().R;
+          first = lastShot.image;
+        }
+        const sameRectangle = !toBack || boundLine().R === rectangleInFront;
+        if (!box || !sameRectangle) {
+          t.check({ id: `${name}/rectangle`, title: `${name}: the preview rectangle is found on screen${toBack ? ' (the one measured in front of the page, which this session must log too)' : ''}`, pass: false, actual: { box, logged: boundLine().R, inFront: rectangleInFront } });
+          await t.stop();
+          continue;
+        }
+        const mean = (image) => meanColor(image, box, { inset: 3, skipRows }).color;
+        const round = (color) => color.map((value) => Math.round(value * 10) / 10);
+
+        const half = await set(0.5);
+        const shownHalf = await shoot('at-0.5');
+        const pageAtHalf = enableOpacity ? pageShare(toBack ? await screenshot(`opacity-${name}-page-at-0.5`, { backdrop: MAGENTA_CSS }) : shownHalf, toBack ? null : box) : null;
+        const zero = await set(0);
+        const shownZero = await shoot('at-0');
+        const ready = await harness.call('isCameraStarted');
+        const sampleAtZero = await t.call(`${name}-sample-at-0`, 'captureSample', { quality: 85 });
+        const captureAtZero = await t.call(`${name}-capture-at-0`, 'capture', {});
+        const one = await set(1);
+        const shownOne = await shoot('at-1');
+
+        // The picture at alpha 1, before and after, some seconds apart: only when the two are the
+        // same picture does the scene stand still, and only then are the pixels themselves compared
+        // and the narrow limits used. A camera whose picture drifts gets the mean colours and wide limits.
+        const full = mean(first).map((value, channel) => (value + mean(shownOne)[channel]) / 2);
+        const stillness = { meanColour: colorDistance(mean(first), mean(shownOne)), pixels: pixelDifference(first, shownOne, box, { inset: 3, skipRows }) };
+        const stationary = stillness.meanColour <= 1 && stillness.pixels <= 2;
+        const tolerance = stationary ? 0.04 : 0.12;
+        const byMeans = alphaFromMeans({ shown: mean(shownHalf), behind: mean(shownZero), full });
+        const byPixels = stationary ? alphaFromPixels({ shown: shownHalf, behind: shownZero, full: shownOne }, box, { inset: 3, skipRows }) : null;
+        const measured = byPixels?.alpha ?? byMeans.alpha;
+        const row = {
+          name,
+          logged: { enableOpacity: created.enableOpacity, toBack: created.toBack },
+          settled: { '0.5': half, 0: zero, 1: one },
+          sceneStandsStill: stationary,
+          betweenTheTwoPicturesAtFullStrength: { meanColourLevels: Math.round(stillness.meanColour * 10) / 10, meanPixelLevels: Math.round(stillness.pixels * 10) / 10 },
+          meanColour: { atStart: round(mean(first)), 'at 0.5': round(mean(shownHalf)), 'at 0': round(mean(shownZero)), 'at 1': round(mean(shownOne)) },
+          alphaAtHalf: { fromMeanColours: byMeans.alpha, contrast: Math.round(byMeans.contrast), fromPixels: byPixels?.alpha ?? null, unexplainedLevels: byPixels?.residual ?? null },
+          distinctColoursAtZero: colorVariety(shownZero, box),
+          distinctColoursAtOne: colorVariety(shownOne, box),
+        };
+        table.push(row);
+
+        t.check({
+          id: `${name}/settles`,
+          title: `${name}: setOpacity() resolves for 0.5, 0 and 1${enableOpacity ? ', and the session logs each alpha as applied' : ', and the session applies none of them (started without enableOpacity)'}`,
+          pass:
+            created.enableOpacity === String(enableOpacity) &&
+            [half, zero, one].every((entry) => entry.outcome === 'resolved') &&
+            (enableOpacity ? half.applied === 0.5 && zero.applied === 0 && one.applied === 1 : [half, zero, one].every((entry) => entry.applied === null)),
+          actual: row.settled,
+        });
+
+        if (enableOpacity) {
+          const flatAtZero = toBack ? colorVariety(shownZero, box) <= 2 : shareMatching(shownZero, box, magenta, { inset: 3, skipRows }) >= 0.995;
+          t.check({
+            id: `${name}/alpha`,
+            title: `${name}: on screen the preview is half as strong at 0.5 (alpha ${0.5 - tolerance} to ${0.5 + tolerance}, from ${stationary ? 'the pixels of three screenshots of a picture that stands still' : 'the mean colours of three screenshots'}), gone at 0 (${toBack ? 'one flat colour where it was' : 'the page behind it shows at full strength'}) and back at 1`,
+            pass: measured !== null && Math.abs(measured - 0.5) <= tolerance && flatAtZero && colorDistance(mean(first), mean(shownOne)) <= (stationary ? 3 : 25) && colorVariety(shownOne, box) >= 8,
+            actual: { ...row.alphaAtHalf, meanColour: row.meanColour, distinctColoursAtZero: row.distinctColoursAtZero, distinctColoursAtOne: row.distinctColoursAtOne, sceneStandsStill: stationary },
+          });
+          t.check({
+            id: `${name}/page-not-dimmed`,
+            title: `${name}: at 0.5 the page ${toBack ? 'above the preview' : 'around the preview'} is drawn at full strength - the alpha is the preview's, not the WebView's`,
+            pass: pageAtHalf >= 0.995,
+            actual: { shareOfThePageAtFullStrength: pageAtHalf },
+          });
+          // Stills and samples come from the camera, not from the view: they are as bright at alpha 0 as at 1.
+          const captureAtOne = await t.call(`${name}-capture-at-1`, 'capture', {});
+          const sampleAtOne = await t.call(`${name}-sample-at-1`, 'captureSample', { quality: 85 });
+          const means = { captureAtZero: await pictureMean(captureAtZero), captureAtOne: await pictureMean(captureAtOne), sampleAtZero: await pictureMean(sampleAtZero), sampleAtOne: await pictureMean(sampleAtOne) };
+          const allowed = stationary ? 6 : 30;
+          t.check({
+            id: `${name}/alive-at-zero`,
+            title: `${name}: at alpha 0 isCameraStarted() is true, and a capture and a sample resolve with pictures as bright as at alpha 1 (mean colour within ${allowed} levels) - nothing but the view is dimmed`,
+            pass:
+              ready.result?.value === true &&
+              Object.values(means).every((value) => value !== null) &&
+              colorDistance(means.captureAtZero, means.captureAtOne) <= allowed &&
+              colorDistance(means.sampleAtZero, means.sampleAtOne) <= allowed,
+            actual: { isCameraStarted: ready.result ?? ready.error, capture: brief(captureAtZero.record), sample: brief(sampleAtZero.record), meanColour: Object.fromEntries(Object.entries(means).map(([key, value]) => [key, value && round(value)])) },
+          });
+        } else {
+          const allowed = stationary ? 3 : 25;
+          t.check({
+            id: `${name}/unchanged`,
+            title: `${name}: without enableOpacity the preview on screen is the same after setOpacity(0.5) and setOpacity(0) (mean colour within ${allowed} levels of the picture at the start, still a camera picture)`,
+            pass: colorDistance(mean(shownHalf), full) <= allowed && colorDistance(mean(shownZero), full) <= allowed && colorVariety(shownZero, box) >= 8 && ready.result?.value === true && captureAtZero.record.outcome === 'resolved' && sampleAtZero.record.outcome === 'resolved',
+            actual: { meanColour: row.meanColour, distinctColoursAfterZero: row.distinctColoursAtZero, isCameraStarted: ready.result ?? ready.error },
+          });
+        }
+
+        // Once, on the rear camera in front of the page: values the form would not send, a flip and a new session.
+        if (enableOpacity && !toBack && position === 'rear') {
+          const odd = {};
+          for (const [label, args, wanted] of [
+            ['2', { opacity: 2 }, 1],
+            ['-0.5', { opacity: -0.5 }, 0],
+            ['"0.5" (a string)', { opacity: '0.5' }, 1],
+            ['null', { opacity: null }, 1],
+            ['missing', {}, 1],
+          ]) {
+            const mark = logMark();
+            const record = await rawCall('setOpacity', args);
+            const line = logSince(mark, / opacity alpha=/).at(-1) ?? null;
+            odd[label] = { outcome: record.error ?? record.outcome, applied: line ? Number(/alpha=(-?[\d.]+)/.exec(line)[1]) : null, wanted };
+          }
+          t.check({
+            id: `${name}/odd-values`,
+            title: `${name}: a value outside 0 to 1 is brought to the nearer end, and a value that is no number or is missing means 1; each call resolves`,
+            pass: Object.values(odd).every((entry) => entry.outcome === 'resolved' && entry.applied === entry.wanted),
+            actual: odd,
+          });
+
+          // The alpha belongs to the session: the view of the other lens has it too.
+          await set(0.5);
+          const flip = await harness.call('flip');
+          const flippedHalf = await shoot('flipped-at-0.5');
+          await set(0);
+          const flippedZero = await shoot('flipped-at-0');
+          await set(1);
+          const flippedOne = await shoot('flipped-at-1');
+          const afterFlip = alphaFromMeans({ shown: mean(flippedHalf), behind: mean(flippedZero), full: mean(flippedOne) });
+          t.check({
+            id: `${name}/kept-over-a-flip`,
+            title: `${name}: the alpha set before a flip() is the alpha of the preview after it (0.5 within 0.12, from the mean colours of three screenshots)`,
+            pass: flip.outcome === 'resolved' && afterFlip.alpha !== null && Math.abs(afterFlip.alpha - 0.5) <= 0.12,
+            actual: { flip: brief(flip), alpha: afterFlip.alpha, contrast: Math.round(afterFlip.contrast) },
+          });
+
+          // And it ends with the session: the next one is fully opaque again.
+          await set(0.5);
+          await t.stop();
+          await t.start({ position, toBack, ...RECT, enableOpacity: true });
+          const fresh = await shoot('new-session');
+          const inNewSession = alphaFromMeans({ shown: mean(fresh), behind: mean(shownZero), full });
+          t.check({
+            id: `${name}/new-session`,
+            title: `${name}: a session that was stopped at 0.5 leaves nothing behind - the next session's preview is fully opaque (alpha at least ${stationary ? 0.96 : 0.85})`,
+            pass: inNewSession.alpha !== null && inNewSession.alpha >= (stationary ? 0.96 : 0.85),
+            actual: { alpha: inNewSession.alpha, meanColour: round(mean(fresh)), meanColourAtOneBefore: round(full) },
+          });
+        }
+        await t.stop();
+      }
+    }
+  }
+  measurements.opacity = table;
+  t.note(`opacity per session (reported; the checks above are judged): ${JSON.stringify(table)}`);
+});
+
+defineCase('gestures', 'enableZoom: pinch to zoom and tap to focus by real touches, in front of and behind the page, and not without the option (C7)', async (t) => {
+  // In front of the page: a rectangle with a margin on every side, so that there is a page to touch around it.
+  const RECT = { x: 40, y: 120, width: 240, height: 320 };
+  const pinching = pinchInput(touch.pinchSupport());
+  const pinchable = pinchPlan(pinching, VERIFIED);
+  const canPinch = pinchable.action === 'run';
+  const noPinch = `a two-finger gesture cannot be sent to this device (${pinchable.reason}); the instrumented tests gs02 to gs08 inject pinches`;
+  if (pinchable.action === 'fail') {
+    // An emulator takes a pinch through its console, and this run only works on a verified
+    // emulator. Not finding its touch screen - or anything else that says no pinch can be sent - is
+    // a fault of the run, not a property of the device: the pinch checks below are left out, and
+    // that is a failure.
+    t.check({ id: 'pinch-input', title: 'A two-finger gesture can be sent to this emulator: its touch screen is found (without it the pinch checks of this case are left out)', pass: false, actual: { reason: pinchable.reason, support: touch.pinchSupport() } });
+  }
+  const table = {};
+  const near = (actual, wanted) => Math.abs(actual - wanted) <= wanted * 0.08;
+  /** The soft keyboard takes BACK for itself: it must be gone before BACK is meant for the app. */
+  const keyboardShown = () => /mInputShown=true/.test(device.tryShell('dumpsys input_method | grep -m1 mInputShown'));
+  async function closeKeyboard() {
+    await page.evaluate('document.activeElement?.blur?.()');
+    await sleep(700);
+    if (keyboardShown()) {
+      touch.back();
+      await sleep(700);
+    }
+    return !keyboardShown();
+  }
+  /** BACK, and whether the app's own handler saw it and stopped the preview. */
+  async function backStopsThePreview() {
+    await harness.clearLog();
+    touch.back();
+    let stopped = false;
+    for (let attempt = 0; attempt < 20 && !stopped; attempt++) {
+      await sleep(250);
+      stopped = (await harness.call('isCameraStarted')).result?.value === false;
+    }
+    const log = await harness.log();
+    return { stopped, handled: log.some((entry) => entry.kind === 'lifecycle' && /hardware back: stopping the preview/.test(entry.text ?? '')), appStillInFront: device.tryShell('dumpsys window | grep -m1 mCurrentFocus').includes(appId) };
+  }
+
+  // ---- (a) without enableZoom nothing happens
+  let startMark = logMark();
+  await t.start({ position: 'rear', toBack: false, ...RECT });
+  let created = fields(logSince(startMark, / session created /).at(-1));
+  let box = await measurePreview('gestures-off-rect');
+  await harness.setChromeHidden(true);
+  if (box) {
+    const tap = await tapAt(inBox(box, 0.25, 0.3));
+    const pinch = canPinch ? await pinchAt(inBox(box, 0.5, 0.5), box.width * 0.25, box.width * 0.5) : null;
+    t.check({
+      id: 'off/nothing-happens',
+      title: 'Without enableZoom a tap and a pinch inside the preview ask the camera for nothing: no focus request, no zoom request',
+      pass: created.enableZoom === 'false' && tap.focus.length === 0 && (!pinch || (pinch.pinch.length === 0 && pinch.zoomRequests === 0)),
+      actual: { logged: { enableZoom: created.enableZoom }, tap, pinch: pinch ?? noPinch },
+    });
+  } else {
+    t.check({ id: 'off/nothing-happens', title: 'Without enableZoom: the preview rectangle is found on screen', pass: false, actual: { box } });
+  }
+  await harness.setChromeHidden(false);
+  await t.stop();
+
+  // ---- (b) in front of the page
+  startMark = logMark();
+  await t.start({ position: 'rear', toBack: false, enableZoom: true, ...RECT });
+  created = fields(logSince(startMark, / session created /).at(-1));
+  box = await measurePreview('gestures-in-front-rect');
+  if (!box) {
+    t.check({ id: 'in-front/rectangle', title: 'In front of the page: the preview rectangle is found on screen', pass: false, actual: { box } });
+    await t.stop();
+  } else {
+    await harness.setChromeHidden(true);
+    // The panel sits below the preview, outside it.
+    await installProbe({ left: RECT.x, top: RECT.y + RECT.height + 16, width: RECT.width, height: 150 });
+    const first = await tapAt(inBox(box, 0.25, 0.3));
+    const second = await tapAt(inBox(box, 0.8, 0.75));
+    t.check({
+      id: 'in-front/tap-focuses',
+      title: 'In front of the page: a tap inside the preview asks for focus and exposure at the point of the view that was touched (two taps, each within 4 px), or the camera says that it has none for that point',
+      pass: created.enableZoom === 'true' && focusedAt(first.focus, box, 0.25, 0.3) && focusedAt(second.focus, box, 0.8, 0.75),
+      actual: { first, second, rectangle: [box.width, box.height] },
+    });
+    measurements.focus = { inFront: { first: first.focus[0], answers: [...first.focusAnswers, ...second.focusAnswers] } };
+
+    const beside = await tapAt({ x: box.right + 12 * environment.devicePixelRatio, y: box.top + box.height / 2 });
+    const button = await tapAt(await elementPoint('#cph-probe-button'));
+    const afterButton = await probeState();
+    t.check({
+      id: 'in-front/outside-is-the-pages',
+      title: 'In front of the page: a tap beside the preview and a tap on a button of the page below it ask the camera for nothing, and the button is clicked',
+      pass: beside.focus.length === 0 && button.focus.length === 0 && afterButton?.clicks === 1,
+      actual: { beside: beside.focus, onTheButton: button.focus, buttonClicks: afterButton?.clicks ?? null },
+    });
+
+    // The text field of the page keeps the keyboard focus while the preview is touched.
+    touch.tap(...Object.values(await elementPoint('#cph-probe-input')));
+    await sleep(900);
+    const focusedField = await probeState();
+    const whileFocused = await tapAt(inBox(box, 0.5, 0.2));
+    const stillFocused = await probeState();
+    device.shell('input text 42');
+    await sleep(700);
+    const typed = await probeState();
+    const keyboardClosed = await closeKeyboard();
+    t.check({
+      id: 'in-front/keyboard-focus',
+      title: 'In front of the page: a text field of the page that has the focus keeps it when the preview is tapped - the tap still reaches the camera - and what is typed afterwards goes into the field',
+      pass: focusedField?.inputFocused === true && whileFocused.focus.length === 1 && stillFocused?.inputFocused === true && stillFocused.documentHasFocus === true && typed?.value === '42' && keyboardClosed,
+      actual: { focusedByTheTap: focusedField?.inputFocused, focusRequests: whileFocused.focus.length, focusedAfterTheTapOnThePreview: stillFocused?.inputFocused, documentHasFocus: stillFocused?.documentHasFocus, typed: typed?.value, keyboardClosed },
+    });
+
+    const drag = await gesture(() => touch.drag(inBox(box, 0.3, 0.3), inBox(box, 0.3, 0.7), 350));
+    const longPress = await gesture(() => touch.press(...Object.values(inBox(box, 0.6, 0.4)), 900), { settleMs: 500 });
+    t.check({
+      id: 'in-front/not-a-tap',
+      title: 'In front of the page: a drag and a long press inside the preview are no tap - no focus request',
+      pass: drag.focus.length === 0 && longPress.focus.length === 0,
+      actual: { drag: drag.focus, longPress: longPress.focus },
+    });
+
+    const pinchTitle = 'In front of the page: two fingers moving apart to twice their distance zoom in proportion, within the lens\'s range (a lens that does not zoom stays as it is and is asked for nothing); the pinch is no tap; a capture is logged with that ratio; pinching back returns';
+    if (canPinch) {
+      const out = await pinchAt(inBox(box, 0.5, 0.5), box.width * 0.25, box.width * 0.5);
+      const outward = readPinch('gestures/in-front/pinch-zooms (the outward pinch)', pinching, box, out);
+      const picture = await t.call('in-front-zoomed', 'capture', {});
+      const pictureZoom = Number(captureLine().zoom);
+      const back = await pinchAt(inBox(box, 0.5, 0.5), box.width * 0.5, box.width * 0.25);
+      const returned = readPinch('gestures/in-front/pinch-zooms (the pinch back)', pinching, box, back);
+      const outside = await pinchAt({ x: box.left + box.width / 2, y: box.bottom + 60 * environment.devicePixelRatio }, box.width * 0.25, box.width * 0.5);
+      // Both pinches are judged from every line they logged and against the history of the lens;
+      // a reading that is missing, not known or contradicted fails the check and is named in it.
+      const pair = judgePinchPair({ out: outward, back: returned, pictureZoom });
+      table.inFront = { out: outward.reading, pictureZoom, back: returned.reading, zoomRequests: [out.zoomRequests, back.zoomRequests], outside: outside.zoomRequests };
+      t.check({
+        id: 'in-front/pinch-zooms',
+        title: pinchTitle,
+        pass: out.focus.length === 0 && back.focus.length === 0 && picture.record.outcome === 'resolved' && pair.pass,
+        actual: { ...table.inFront, lensZooms: pair.lensZooms, problems: pair.problems, linesLogged: [out.pinch.length, back.pinch.length], focusRequestsDuringThePinches: out.focus.length + back.focus.length, picture: brief(picture.record) },
+      });
+      t.check({
+        id: 'in-front/pinch-outside',
+        title: 'In front of the page: two fingers moving apart below the preview, on the page, ask the camera for nothing',
+        pass: outside.pinch.length === 0 && outside.zoomRequests === 0 && outside.focus.length === 0,
+        actual: outside,
+      });
+    } else {
+      t.skip({ id: 'in-front/pinch-zooms', title: pinchTitle, reason: noPinch });
+    }
+
+    await removeProbe();
+    const back = await backStopsThePreview();
+    t.check({
+      id: 'in-front/back',
+      title: 'In front of the page: BACK reaches the app although the preview is on top and takes touches - the app\'s own handler stops the preview',
+      pass: back.stopped && back.handled && back.appStillInFront,
+      actual: back,
+    });
+    await harness.setChromeHidden(false);
+    await t.stop();
+  }
+
+  // ---- (c) behind the page, as the BOSS811 application uses it: paddingBottom 56, no height
+  const FOOTER = { position: 'rear', paddingBottom: 56, disableAudio: true };
+  await t.start({ ...FOOTER, toBack: false });
+  const footerBox = await measurePreview('gestures-footer-rect');
+  const inFrontRectangle = boundLine().R;
+  await t.stop();
+  startMark = logMark();
+  await t.start({ ...FOOTER, toBack: true, enableZoom: true });
+  created = fields(logSince(startMark, / session created /).at(-1));
+  if (!footerBox || boundLine().R !== inFrontRectangle) {
+    t.check({ id: 'behind/rectangle', title: 'Behind the page: the session logs the rectangle that was measured in front of the page', pass: false, actual: { box: footerBox, inFront: inFrontRectangle, behind: boundLine().R } });
+    await t.stop();
+  } else {
+    box = footerBox;
+    await harness.setChromeHidden(true);
+    // The panel lies over the preview this time: the page is above the camera picture.
+    const PANEL = { left: 24, top: 220, width: 200, height: 200 };
+    await installProbe(PANEL);
+    const open = await tapAt(inBox(box, 0.8, 0.12));
+    t.check({
+      id: 'behind/tap-focuses',
+      title: 'Behind the page (paddingBottom 56, height omitted, toBack: true): a tap on the page where the preview shows through asks for focus at the point of the view under it, within 4 px',
+      pass: created.enableZoom === 'true' && created.toBack === 'true' && focusedAt(open.focus, box, 0.8, 0.12),
+      actual: { tap: open, rectangle: [box.width, box.height] },
+    });
+    measurements.focus = { ...measurements.focus, behind: { first: open.focus[0], answers: open.focusAnswers } };
+
+    const buttonPoint = await elementPoint('#cph-probe-button');
+    const button = await tapAt(buttonPoint);
+    const afterButton = await probeState();
+    // A third of the way down the footer: clear of the preview above and of the system's own strip at the very bottom.
+    const footerPoint = { x: box.left + box.width / 2, y: box.bottom + (frame.box.bottom - box.bottom) * 0.3 };
+    const footer = await tapAt(footerPoint);
+    const afterFooter = await probeState();
+    const footerClick = afterFooter?.pageClicks.at(-1) ?? null;
+    t.check({
+      id: 'behind/page-keeps-its-touches',
+      title: 'Behind the page: a button of the page over the preview is clicked by a tap (the camera, which is under it, is asked for focus at that point as well); a tap in the 56 dp footer below the preview is the page\'s alone - the page gets its click there and the camera is asked for nothing',
+      pass: afterButton?.clicks === 1 && button.focus.length === 1 && insideBox(box, buttonPoint) && footer.focus.length === 0 && footerClick !== null && (afterFooter?.pageClicks.length ?? 0) === (afterButton?.pageClicks.length ?? 0) + 1 && Math.abs(pagePoint(footerClick.x, footerClick.y).y - footerPoint.y) <= 6,
+      actual: { buttonClicks: afterButton?.clicks ?? null, focusRequestsForTheButton: button.focus, focusRequestsInTheFooter: footer.focus, clickInTheFooter: footerClick, footerHeightPx: frame.box.bottom - box.bottom },
+    });
+
+    const scroll = await gesture(async () => {
+      const from = await elementPoint('#cph-touch-probe', { fy: 0.85 });
+      const to = await elementPoint('#cph-touch-probe', { fy: 0.2 });
+      touch.drag(from, to, 400);
+    });
+    const afterScroll = await probeState();
+    await page.evaluate(`document.getElementById('cph-touch-probe').scrollTop = 0`);
+    await sleep(300);
+    touch.tap(...Object.values(await elementPoint('#cph-probe-input')));
+    await sleep(900);
+    const focusedField = await probeState();
+    device.shell('input text 42');
+    await sleep(700);
+    const typed = await probeState();
+    const keyboardClosed = await closeKeyboard();
+    t.check({
+      id: 'behind/scrolling-and-typing',
+      title: 'Behind the page: a drag scrolls the page\'s panel and is no tap for the camera; a tap on the page\'s text field gives it the focus and what is typed goes into it',
+      pass: afterScroll?.scrollTop > 0 && scroll.focus.length === 0 && focusedField?.inputFocused === true && typed?.value === '42' && keyboardClosed,
+      actual: { scrolledByPx: afterScroll?.scrollTop ?? null, focusRequestsDuringTheDrag: scroll.focus.length, fieldFocused: focusedField?.inputFocused, typed: typed?.value, keyboardClosed },
+    });
+
+    const pinchTitle = 'Behind the page: two fingers moving apart on the page over the preview zoom the camera in proportion, within the lens\'s range; in the footer they ask for nothing';
+    if (canPinch) {
+      const center = inBox(box, 0.5, 0.72);
+      const out = await pinchAt(center, box.width * 0.25, box.width * 0.5);
+      const outward = readPinch('gestures/behind/pinch-zooms (the outward pinch)', pinching, box, out);
+      const back = await pinchAt(center, box.width * 0.5, box.width * 0.25);
+      const returned = readPinch('gestures/behind/pinch-zooms (the pinch back)', pinching, box, back);
+      const inFooter = await pinchAt(footerPoint, box.width * 0.25, box.width * 0.5);
+      // As in front of the page: both pinches, every line, the history of the lens.
+      const pair = judgePinchPair({ out: outward, back: returned });
+      table.behind = { out: outward.reading, back: returned.reading, zoomRequests: [out.zoomRequests, back.zoomRequests], inTheFooter: inFooter.zoomRequests };
+      t.check({
+        id: 'behind/pinch-zooms',
+        title: pinchTitle,
+        pass: out.focus.length === 0 && inFooter.pinch.length === 0 && inFooter.zoomRequests === 0 && pair.pass,
+        actual: { ...table.behind, lensZooms: pair.lensZooms, problems: pair.problems, linesLogged: [out.pinch.length, back.pinch.length], linesLoggedInTheFooter: inFooter.pinch.length },
+      });
+    } else {
+      t.skip({ id: 'behind/pinch-zooms', title: pinchTitle, reason: noPinch });
+    }
+    await removeProbe();
+
+    // The app's own controls, with real touches: the Sample button of the dock, and its panel.
+    await harness.setChromeHidden(false);
+    await sleep(500);
+    await harness.clearLog();
+    const samplePoint = await elementPoint('[data-testid="dock-sample"]');
+    const sampleTap = samplePoint ? await gesture(() => touch.tap(samplePoint.x, samplePoint.y), { settleMs: 2500 }) : null;
+    const appLog = await harness.log();
+    const sampled = appLog.filter((entry) => entry.method === 'captureSample' && entry.kind === 'resolved').length;
+    const expectedFocus = samplePoint && insideBox(box, samplePoint) ? 1 : 0;
+    t.check({
+      id: 'behind/app-button',
+      title: 'Behind the page: the app\'s own Sample button, tapped for real, takes a sample; the camera is asked for focus only when the button lies over the preview',
+      pass: sampleTap !== null && sampled === 1 && sampleTap.focus.length === expectedFocus,
+      actual: { samplesResolved: sampled, buttonOverThePreview: expectedFocus === 1, focusRequests: sampleTap?.focus ?? null },
+    });
+    const back = await backStopsThePreview();
+    t.check({
+      id: 'behind/back',
+      title: 'Behind the page: BACK reaches the app - its own handler stops the preview',
+      pass: back.stopped && back.handled && back.appStillInFront,
+      actual: back,
+    });
+    await t.stop();
+  }
+
+  // ---- (d) the zoom belongs to the session and to the lens
+  const keptTitle = 'The zoom ratio set by a pinch is asked of the camera again after the display is turned and after HOME and back, and is forgotten by a flip';
+  await t.start({ position: 'rear', toBack: false, enableZoom: true, ...RECT });
+  box = await measurePreview('gestures-kept-rect');
+  const probing = canPinch && box ? await pinchAt(inBox(box, 0.5, 0.5), box.width * 0.25, box.width * 0.5) : null;
+  // Two things that must not be mixed up: the lens reported a range without room in it (a measured
+  // fact: nothing to keep), and the measurement itself did not happen or cannot be trusted - no
+  // pinch could be sent, no rectangle, no line, no numbers, a range the camera did not give, a
+  // reading that contradicts another one of the same lens (a failure). lib/zoom-reading.mjs.
+  const lens = readPinch('gestures/zoom-kept', pinching, box, probing);
+  const kept = zoomCheckPlan(lens, VERIFIED);
+  const probe = lens.reading;
+  table.lens = { kind: lens.kind, reason: lens.reason };
+  if (kept.action === 'fail') {
+    t.check({ id: 'zoom-kept', title: `${keptTitle} - for which the zoom range of the lens has to be read first`, pass: false, actual: { measurement: 'broken', reason: kept.reason, previewRectangle: box, pinch: probing } });
+  } else if (kept.action === 'skip' && !kept.measured) {
+    // Not on the verified emulator this run works on; kept for a target that is established not to be one.
+    t.skip({ id: 'zoom-kept', title: keptTitle, reason: noPinch });
+  } else if (kept.action === 'skip') {
+    t.skip({ id: 'zoom-kept', title: keptTitle, reason: `the rear lens of this device does not zoom (measured: range ${probe.min}..${probe.max}, from the line the session logged when the pinch ended): there is no ratio to keep; shown by the instrumented test zm01 on a camera that zooms, and to be confirmed on a phone` });
+  } else {
+    const turnMark = logMark();
+    await rotateTo(1);
+    const afterTurn = await awaitLog(turnMark, / zoom restored on g\d+/);
+    const turned = await t.call('zoom-after-turn', 'capture', {});
+    const zoomAfterTurn = Number(captureLine().zoom);
+    await rotateTo(0);
+    const homeMark = logMark();
+    const ready = await leaveAndReturn();
+    const afterHome = await awaitLog(homeMark, / zoom restored on g\d+/);
+    const resumed = await t.call('zoom-after-resume', 'capture', {});
+    const zoomAfterHome = Number(captureLine().zoom);
+    const flip = await harness.call('flip');
+    const flipped = await t.call('zoom-after-flip', 'capture', {});
+    const zoomAfterFlip = Number(captureLine().zoom);
+    table.kept = { set: probe.ratio, afterTurn: zoomAfterTurn, afterHome: zoomAfterHome, afterFlip: zoomAfterFlip };
+    t.check({
+      id: 'zoom-kept',
+      title: keptTitle,
+      pass: probe.ratio - probe.min > FIXED_RANGE_EPSILON && afterTurn !== null && turned.record.outcome === 'resolved' && near(zoomAfterTurn, probe.ratio) && ready && afterHome !== null && resumed.record.outcome === 'resolved' && near(zoomAfterHome, probe.ratio) && flip.outcome === 'resolved' && flipped.record.outcome === 'resolved' && zoomAfterFlip === 1,
+      actual: { ...table.kept, range: [probe.min, probe.max], restoredAfterTurn: afterTurn?.replace(/^.*: /, '') ?? null, restoredAfterHome: afterHome?.replace(/^.*: /, '') ?? null, flip: brief(flip) },
+    });
+  }
+  device.tryShell('settings put system user_rotation 0');
+  await t.stop();
+  measurements.gestures = table;
+  t.note(`gestures (reported; the checks above are judged): touch screen ${JSON.stringify(touch.describe())}; ${JSON.stringify(table)}; focus ${JSON.stringify(measurements.focus ?? null)}`);
+});
+
+defineCase('zoomed-large-request', 'A zoomed preview and a capture that needs a larger still stream: what the preview showed at the shutter is what the picture shows (C7 with D11b)', async (t) => {
+  const REQUEST = { width: 8000, height: 6000 };
+  const title = 'A capture({ width: 8000, height: 6000 }) from a zoomed preview binds the larger still stream once, with the zoom and the flash mode asked of the camera again before the shutter; the repeat and a capture without dimensions keep the zoom';
+  const pinching = pinchInput(touch.pinchSupport());
+  const pinchable = pinchPlan(pinching, VERIFIED);
+  if (pinchable.action === 'skip') {
+    // Not on the verified emulator this run works on; kept for a target that is established not to be one.
+    t.skip({ id: 'zoom-survives-the-upgrade', title, reason: `a two-finger gesture cannot be sent to this device (${pinchable.reason}); the instrumented tests zm02 and fl11 cover the order` });
+    return;
+  }
+  if (pinchable.action === 'fail') {
+    t.check({ id: 'zoom-survives-the-upgrade', title: `${title} - for which a pinch has to be sent first`, pass: false, actual: { measurement: 'broken', reason: pinchable.reason, support: touch.pinchSupport() } });
+    return;
+  }
+  const dims = (image) => (image ? `${image.encodedWidth}x${image.encodedHeight}` : null);
+  const rebindLines = () => countLines(/ generation g\d+ STILL_STREAM /);
+  let done = false;
+  // Why a rectangle was left out. `reasons` are measured facts about the camera - no larger still
+  // stream for this rectangle, a zoom range without room in it; with only those the check is
+  // genuinely not possible here. `broken` are measurements that did not happen - a list that could
+  // not be read, no rectangle on screen, no line or no numbers for the pinch - and those fail.
+  const reasons = [];
+  const broken = [];
+  for (const [name, rectangle] of [
+    ['full', {}],
+    ['square', { x: 40, y: 120, width: 200, height: 200 }],
+    ['nearly-16-9', { x: 8, y: 120, width: 344, height: 200 }],
+    ['three-by-four', { x: 40, y: 120, width: 180, height: 240 }],
+  ]) {
+    const startMark = logMark();
+    await t.start({ position: 'rear', toBack: false, enableZoom: true, disableExifHeaderStripping: false, ...rectangle });
+    const before = boundLine();
+    const unit = flashBound(startMark).flashUnit === 'true';
+    const read = { sizes: parseSizes(before.stillSizesOnOffer), rotationDegrees: Number(before.rotationDegrees), rectangle: size(before.R), bound: size(before.still), boundCrop: rect(before.stillCrop) };
+    const unreadable = unreadableStillStreams(before, read);
+    if (unreadable) {
+      broken.push(`${name}: ${unreadable}`);
+      await t.stop();
+      continue;
+    }
+    const expected = expectedForOversizeRequest(read);
+    if (!expected.rebind) {
+      reasons.push(`${name}: no still size on offer gives more of this rectangle (bound ${before.still}, on offer ${before.stillSizesOnOffer})`);
+      await t.stop();
+      continue;
+    }
+    let box = await measurePreview(`zoomed-large-request-${name}-wide`);
+    const wideShot = lastShot;
+    // The unzoomed picture first: what the zoomed one must NOT look like.
+    const wide = await t.call(`${name}-wide`, 'capture', {});
+    const pinch = box ? await pinchAt(inBox(box, 0.5, 0.5), box.width * 0.25, box.width * 0.5) : null;
+    const lens = readPinch(`zoomed-large-request/${name}`, pinching, box, pinch);
+    const zoomed = zoomCheckPlan(lens, VERIFIED);
+    if (zoomed.action !== 'run') {
+      // Only a range that was read and has no room in it is a fact about the camera; a range that
+      // is missing, unknown or contradicted is a measurement that failed.
+      (zoomed.action === 'skip' && zoomed.measured ? reasons : broken).push(`${name}: ${zoomed.reason}`);
+      await t.stop();
+      continue;
+    }
+    const pinched = lens.reading;
+    const flash = unit ? await harness.call('setFlashMode', { flashMode: 'auto' }) : null;
+    box = await measurePreview(`zoomed-large-request-${name}-pre-shutter`);
+    const preShutter = lastShot;
+    const linesBefore = rebindLines();
+    const mark = logMark();
+    const first = await t.call(`${name}-large`, 'capture', REQUEST);
+    const firstLine = captureLine();
+    const after = boundLine();
+    const order = logSince(mark, / (generation g\d+ STILL_STREAM|zoom restored on g\d+|capture resumed on g\d+|flash bound g\d+)/).map((line) => line.replace(/^.*CameraXPreviewSession\(\s*\d+\): /, '').slice(0, 60));
+    const restoredAt = order.findIndex((line) => /^zoom restored on/.test(line));
+    const resumedAt = order.findIndex((line) => /^capture resumed on/.test(line));
+    const flashAfter = fields(logSince(mark, / flash bound g\d+ /).at(-1));
+    await measurePreview(`zoomed-large-request-${name}-replacement`);
+    const replacement = lastShot;
+    const repeat = await t.call(`${name}-large-repeat`, 'capture', REQUEST);
+    const repeatLine = captureLine();
+    const rebinds = rebindLines() - linesBefore;
+    const plain = await t.call(`${name}-default-after`, 'capture', {});
+    const plainLine = captureLine();
+    const near = (actual) => Math.abs(Number(actual) - pinched.ratio) <= pinched.ratio * 0.08;
+    const row = {
+      rectangle: before.R,
+      zoom: { set: pinched.ratio, range: [pinched.min, pinched.max], large: firstLine.zoom, repeat: repeatLine.zoom, default: plainLine.zoom },
+      flash: { unit, set: flash ? brief(flash) : 'nothing (no flash unit)', large: firstLine.flash, boundAgain: flashAfter.mode ?? null },
+      rebinds,
+      streams: { before: before.still, after: after.still },
+      pictures: { wide: dims(wide.image), large: dims(first.image), repeat: dims(repeat.image), default: dims(plain.image) },
+      waitedForStillStreamMs: Number(firstLine.waitedForStillStreamMs),
+      order,
+    };
+    t.check({
+      id: 'zoom-survives-the-upgrade',
+      title: `${title} (rectangle ${name})`,
+      pass:
+        pinched.ratio - pinched.min > FIXED_RANGE_EPSILON &&
+        first.record.outcome === 'resolved' &&
+        repeat.record.outcome === 'resolved' &&
+        plain.record.outcome === 'resolved' &&
+        rebinds === 1 &&
+        after.still === `${expected.to.width}x${expected.to.height}` &&
+        restoredAt >= 0 &&
+        resumedAt > restoredAt &&
+        Number(firstLine.waitedForStillStreamMs) >= 0 &&
+        Number(repeatLine.waitedForStillStreamMs) === -1 &&
+        near(firstLine.zoom) &&
+        near(repeatLine.zoom) &&
+        near(plainLine.zoom) &&
+        (!unit || (flash.outcome === 'resolved' && firstLine.flash === 'auto' && flashAfter.mode === 'auto')) &&
+        dims(repeat.image) === dims(first.image) &&
+        !!first.image &&
+        !!wide.image &&
+        first.image.encodedWidth * first.image.encodedHeight > wide.image.encodedWidth * wide.image.encodedHeight,
+      actual: first.record.error ?? row,
+    });
+
+    // What the pictures show. With the stationary test scene the marks are compared exactly; with
+    // any other picture the layout of light and dark is, against the unzoomed picture as a control.
+    const landmark = await landmarks(t, `${name}-large`, first, { exifPreserving: false, id: 'landmarks-pre-shutter', what: 'the large picture against the zoomed preview before the shutter', shot: preShutter, origin: { x: rectangle.x ?? 0, y: rectangle.y ?? 0 } });
+    if (landmark !== null) {
+      await landmarks(t, `${name}-large-repeat`, repeat, { exifPreserving: false, id: 'landmarks-replacement', what: 'the repeat against the preview on the larger stream', shot: replacement, origin: { x: rectangle.x ?? 0, y: rectangle.y ?? 0 } });
+    }
+    const grid = (shot) => coarse(cropImage(shot.image, shot.box));
+    const picture = async (capture, part) => coarse(await decodeJpeg(capture.bytes), part ? { part } : {});
+    const zoomedPreview = grid(preShutter);
+    const likeness = {
+      largeAgainstZoomedPreview: unlikeness(zoomedPreview, await picture(first)),
+      repeatAgainstReplacementPreview: unlikeness(grid(replacement), await picture(repeat)),
+      defaultAgainstReplacementPreview: unlikeness(grid(replacement), await picture(plain)),
+      control_widePictureAgainstZoomedPreview: unlikeness(zoomedPreview, await picture(wide)),
+      control_middleOfWidePictureAgainstZoomedPreview: unlikeness(zoomedPreview, await picture(wide, middlePart(pinched.ratio))),
+      control_widePreviewAgainstZoomedPreview: unlikeness(zoomedPreview, grid(wideShot)),
+    };
+    const worst = Math.max(likeness.largeAgainstZoomedPreview, likeness.repeatAgainstReplacementPreview, likeness.defaultAgainstReplacementPreview);
+    t.check({
+      id: 'content',
+      title: 'The large picture, its repeat and the capture without dimensions show what the zoomed preview showed: each is more like the preview next to it than the unzoomed picture is like the zoomed preview, by half at least (layout of light and dark on a 24 by 24 grid; the scene of this camera may move between a screenshot and a picture)',
+      pass: worst <= likeness.control_widePictureAgainstZoomedPreview * 0.5 && likeness.control_widePictureAgainstZoomedPreview >= 6,
+      actual: { ...likeness, zoom: pinched.ratio },
+    });
+    measurements.zoomedLargeRequest = { ...row, likeness };
+    done = true;
+    await t.stop();
+    break;
+  }
+  if (broken.length > 0) {
+    t.check({
+      id: 'measurement',
+      title: 'Every rectangle that was tried could be measured: the still sizes the session has on offer, the preview rectangle on screen, and the zoom range a pinch reports',
+      pass: false,
+      actual: { broken, measuredAndLeftOut: reasons },
+    });
+  }
+  if (!done && broken.length === 0) {
+    t.skip({
+      id: 'zoom-survives-the-upgrade',
+      title,
+      reason: `no rectangle on this device has both a lens that zooms and a larger still stream to bind, as measured (${reasons.join('; ')}); the instrumented tests zm02 (a camera that zooms) and fl11, fl12, fl13 (seams) cover it, and it is to be confirmed on a phone`,
+    });
+  } else if (!done) {
+    t.skip({
+      id: 'zoom-survives-the-upgrade',
+      title,
+      status: 'blocked',
+      reason: `not shown, and not because of the camera: a measurement failed (the failed check zoomed-large-request/measurement: ${broken.join('; ')})${reasons.length > 0 ? `; measured and left out: ${reasons.join('; ')}` : ''}`,
+    });
+  }
+});
+
+defineCase('host-state', 'The host after a session: the orientation lock and the background of the WebView (C5, C6)', async (t) => {
+  const LOCKED = 'SCREEN_ORIENTATION_LOCKED';
+  const background = (name) => webViewBackground(`host-state-${name}`);
+  const waitForRotation = async (wanted) => {
+    for (let attempt = 0; attempt < 20 && displayRotation() !== wanted; attempt++) {
+      await sleep(250);
+    }
+    return displayRotation();
+  };
+
+  // A freshly started app: the WebView has the background Capacitor gave it and nothing was ever changed.
+  page?.close();
+  device.tryShell(`am force-stop ${appId}`);
+  device.removeForward(port);
+  device.launch(appId);
+  await attach();
+  await harness.reset();
+  await sleep(1000);
+  const pristine = await background('pristine');
+  const before = requestedOrientation();
+  if (before === null) {
+    t.note('the system does not report the requested orientation of the activity on this device (dumpsys activity activities, mCurrentAppOrientation); the lock is judged by whether the display follows a turn');
+  }
+  const knows = before !== null;
+
+  // ---- a locked session; a second start() and a second stop() are turned away and change nothing
+  const lockedStart = await harness.call('start', { position: 'rear', toBack: true, lockAndroidOrientation: true });
+  const whileLocked = requestedOrientation();
+  const seenThrough = await background('during-a-session');
+  await rotateTo(1);
+  const heldAt = displayRotation();
+  const duplicate = await harness.call('start', { position: 'rear', toBack: true });
+  const afterDuplicate = requestedOrientation();
+  const stop = await harness.call('stop');
+  const followed = await waitForRotation(1);
+  const afterStop = requestedOrientation();
+  const redundant = await harness.call('stop');
+  const afterRedundant = requestedOrientation();
+  await rotateTo(0);
+  t.check({
+    id: 'lock/held-and-released',
+    title: 'lockAndroidOrientation: the display stays as it was while the preview runs although the device is turned; a second start() rejects with "camera already started" and leaves the lock in place; stop() gives the activity back the orientation it asked for before, and the display follows the turn; a second stop() rejects with "camera already stopped" and changes nothing',
+    pass:
+      lockedStart.outcome === 'resolved' &&
+      heldAt === 0 &&
+      duplicate.outcome === 'rejected' &&
+      duplicate.error === 'camera already started' &&
+      stop.outcome === 'resolved' &&
+      followed === 1 &&
+      redundant.outcome === 'rejected' &&
+      redundant.error === 'camera already stopped' &&
+      (!knows || (whileLocked === LOCKED && afterDuplicate === LOCKED && afterStop === before && afterRedundant === before)),
+    actual: { start: brief(lockedStart), requested: { before, whileLocked, afterTheRejectedStart: afterDuplicate, afterStop, afterTheRejectedStop: afterRedundant }, displayRotation: { turnedWhileLocked: heldAt, afterStop: followed }, secondStart: brief(duplicate), stop: brief(stop), secondStop: brief(redundant) },
+  });
+
+  // ---- a session without a lock; a start() WITH a lock that is turned away must not lock anything
+  const plainStart = await harness.call('start', { position: 'rear', toBack: true });
+  const rejectedLock = await harness.call('start', { position: 'rear', toBack: true, lockAndroidOrientation: true });
+  const afterRejectedLock = requestedOrientation();
+  await rotateTo(1);
+  const freeAt = displayRotation();
+  const plainStop = await harness.call('stop');
+  const afterPlainStop = requestedOrientation();
+  await rotateTo(0);
+  t.check({
+    id: 'lock/rejected-start-locks-nothing',
+    title: 'A start() with lockAndroidOrientation that is rejected because a preview is running locks nothing: the display follows a turn, and stop() leaves the requested orientation as it was',
+    pass: plainStart.outcome === 'resolved' && rejectedLock.outcome === 'rejected' && rejectedLock.error === 'camera already started' && freeAt === 1 && plainStop.outcome === 'resolved' && (!knows || (afterRejectedLock === before && afterPlainStop === before)),
+    actual: { secondStart: brief(rejectedLock), requested: { before, afterTheRejectedStart: afterRejectedLock, afterStop: afterPlainStop }, displayRotationAfterTheTurn: freeAt },
+  });
+
+  // ---- sessions one after another, slowly and as fast as the page can issue them
+  const repeated = [];
+  for (let round = 0; round < 3; round++) {
+    const start = await harness.call('start', { position: round % 2 ? 'front' : 'rear', toBack: true, lockAndroidOrientation: true, enableZoom: true, enableOpacity: true });
+    const during = requestedOrientation();
+    const end = await harness.call('stop');
+    repeated.push({ start: brief(start), during, stop: brief(end), after: requestedOrientation() });
+  }
+  const rapid = await page.evaluate(
+    `(async () => {
+      const harness = window.__cameraPreviewHarness;
+      const outcomes = [];
+      for (let round = 0; round < 5; round++) {
+        const start = harness.call('start', { position: 'rear', toBack: true, lockAndroidOrientation: true, enableZoom: true, enableOpacity: true });
+        const stop = harness.call('stop');
+        outcomes.push([(await start).outcome, (await stop).outcome]);
+      }
+      return outcomes;
+    })()`,
+    { timeoutMs: 120_000 },
+  );
+  const afterRapid = requestedOrientation();
+  await rotateTo(1);
+  const freeAfterRapid = displayRotation();
+  await rotateTo(0);
+  t.check({
+    id: 'lock/repeated-sessions',
+    title: 'Locked sessions one after another - three in turn, then five whose stop() is issued right behind the start() - leave the activity with the orientation it asked for before the first; every stop() resolves',
+    pass: repeated.every((round) => round.start === 'resolved' && round.stop === 'resolved' && (!knows || (round.during === LOCKED && round.after === before))) && rapid.every(([, end]) => end === 'resolved') && freeAfterRapid === 1 && (!knows || afterRapid === before),
+    actual: { before, inTurn: repeated, rapid, requestedAfterTheRapidOnes: afterRapid, displayFollowsATurnAfterwards: freeAfterRapid === 1 },
+  });
+
+  // ---- away and back: the session is the same one, so is its lock
+  const pausedStart = await harness.call('start', { position: 'rear', toBack: true, lockAndroidOrientation: true });
+  const ready = await leaveAndReturn();
+  const afterReturn = requestedOrientation();
+  const throughAgain = await background('after-return');
+  const pausedStop = await harness.call('stop');
+  const afterPausedStop = requestedOrientation();
+  t.check({
+    id: 'lock/pause-resume',
+    title: 'HOME and back with a locked preview behind the page: the preview is ready again, still seen through the page and still locked; stop() releases the lock',
+    pass: pausedStart.outcome === 'resolved' && ready && throughAgain.distinctColours >= 8 && pausedStop.outcome === 'resolved' && (!knows || (afterReturn === LOCKED && afterPausedStop === before)),
+    actual: { readyAgain: ready, requested: { afterReturn, afterStop: afterPausedStop }, distinctColoursThroughThePage: throughAgain.distinctColours },
+  });
+
+  // ---- the WebView's background
+  const restored = await background('after-the-sessions');
+  t.check({
+    id: 'background/restored',
+    title: 'The WebView is seen through while a preview runs behind the page, and after stop() it has the background of a freshly started app again (the colour Capacitor is configured with, white when there is none) - after every session above',
+    pass: seenThrough.distinctColours >= 8 && pristine.distinctColours <= 2 && restored.distinctColours <= 2 && colorDistance(pristine.color, restored.color) <= 2,
+    actual: { freshApp: pristine, duringASession: seenThrough, afterTheSessions: restored },
+  });
+
+  measurements.hostState = { requestedOrientationBefore: before, background: { freshApp: pristine, afterTheSessions: restored }, failedStart: {} };
+
+  // ---- a start that fails for good. The system is told to refuse the camera to the app's uid (an
+  // app-op), which the permission check of start() does not see: the start is admitted, takes the
+  // lock and the page, and gets no frame. What it owes the host then is in lib/host-contract.mjs,
+  // letters (a) to (g); it is checked behind the page and in front of it. The device is changed for
+  // this, so it is done to a verified test emulator only, and the mode is put back by the run's
+  // clean-up registry - see lib/camera-refusal.mjs.
+  const failTitle = 'A start() that fails after it was admitted (the system refuses the camera; no first frame within 10 s): what it leaves of the host, behind the page and in front of it';
+  const emulator = verifyTestEmulator(device, target.serial);
+  if (!emulator.verified) {
+    t.skip({
+      id: 'failed-start',
+      title: failTitle,
+      reason: `a start is made to fail by refusing the camera to the app, and that is done to a verified test emulator only - this device is not one (${emulator.reasons.join('; ')}). The bridge's clean-up of a start that fails at once is in CameraPreview.startCamera, the policy in HostStatePolicyTest`,
+    });
+    return;
+  }
+  // In front of the page: a rectangle with a margin on every side, so that there is a page to touch around it.
+  const RECT = { x: 40, y: 120, width: 240, height: 320 };
+  const startArgs = (mode) => (mode === 'in-front' ? { position: 'rear', toBack: false, enableZoom: true, lockAndroidOrientation: true, ...RECT } : { position: 'rear', toBack: true, enableZoom: true, lockAndroidOrientation: true });
+  const settled = (record) => ({ outcome: record.outcome, error: record.error, durationMs: record.durationMs });
+  const judged = (checks) => checks.forEach((check) => t.check({ id: check.id, title: `(${check.letter}) ${check.title}`, pass: check.pass, actual: check.actual }));
+  /** One real tap on a button of the page that lies inside the rectangle the preview has, or had. */
+  async function tapPageButton() {
+    await harness.setChromeHidden(true);
+    await installProbe({ left: RECT.x, top: RECT.y, width: RECT.width, height: 150 });
+    const at = await elementPoint('#cph-probe-button');
+    const tap = at ? await tapAt(at) : null;
+    const state = await probeState();
+    await removeProbe();
+    await harness.setChromeHidden(false);
+    return { clicks: at ? (state?.clicks ?? null) : null, tappedAt: at && { x: Math.round(at.x), y: Math.round(at.y) }, focusRequests: tap?.focus.length ?? null };
+  }
+  /** A capture that may never be answered by a session that is not running: recorded, not thrown. */
+  async function pictureFrom(name) {
+    try {
+      const capture = await t.call(name, 'capture', {});
+      return { outcome: capture.record.outcome, error: capture.record.error, hasImage: !!capture.image };
+    } catch (error) {
+      if (isTargetLost(error)) {
+        throw error;
+      }
+      return { outcome: 'unsettled', error: String(error.message ?? error), hasImage: false };
+    }
+  }
+  /** Refuses the camera, starts, and says why when that did not produce a failed start. */
+  async function refusedStart(mode, seen, afterTheFailure) {
+    let refusal = null;
+    let why = null;
+    try {
+      refusal = refuseCamera({ device, serial: target.serial, appId, cleanup });
+      if (!refusal.refused) {
+        why = refusal.reason;
+      } else {
+        seen.appOpBefore = refusal.before.uidMode;
+        seen.failed = settled(await harness.call('start', startArgs(mode)));
+        if (seen.failed.outcome === 'resolved') {
+          why = `the start resolved although the camera app-op of the app's uid was "ignore" (it was ${JSON.stringify(refusal.before.uidMode)}): this system image does not refuse the camera that way`;
+          await harness.call('stop');
+        } else {
+          await afterTheFailure();
+        }
+      }
+    } finally {
+      // Here at the latest - and by the registry, when the run does not get this far.
+      seen.appOpRestored = refusal?.restore() ?? null;
+    }
+    if (why !== null) {
+      // A test emulator on which the fault cannot be injected is a run that has checked nothing of
+      // (a) to (g): said as a failure, not passed over.
+      t.check({ id: `failed-start/${mode}/camera-refused`, title: 'The camera is refused to the app for the length of the check, and given back afterwards', pass: false, actual: { reason: why, appOpRestored: seen.appOpRestored } });
+    }
+    return why === null;
+  }
+
+  for (const mode of ['behind', 'in-front']) {
+    const seen = { mode, knows, before: requestedOrientation(), pristine };
+    const failedAsMeant = await refusedStart(mode, seen, async () => {
+      // Before any stop(): (b), (c), (d).
+      const orientation = requestedOrientation();
+      const shown = await background(`failed-start-${mode}-before-stop`);
+      const tap = await tapPageButton();
+      await rotateTo(1);
+      const rotationAfterTurn = displayRotation();
+      await rotateTo(0);
+      seen.beforeStop = { orientation, background: shown, clicks: tap.clicks, tappedAt: tap.tappedAt, focusRequests: tap.focusRequests, rotationAfterTurn };
+      seen.isCameraStartedAfterTheFailure = (await harness.call('isCameraStarted')).result?.value ?? null;
+      // (a), then (e).
+      seen.second = settled(await harness.call('start', startArgs(mode)));
+      seen.afterSecond = requestedOrientation();
+      seen.stop = settled(await harness.call('stop'));
+      seen.afterStop = { orientation: requestedOrientation(), background: await background(`failed-start-${mode}-after-stop`) };
+    });
+    if (failedAsMeant) {
+      // (f): the camera is available again.
+      seen.again = settled(await harness.call('start', { position: 'rear', toBack: mode === 'behind' }));
+      seen.picture = await pictureFrom(`after-a-failed-start-${mode}`);
+      await harness.call('stop');
+      judged(judgeFailedStart(seen));
+    }
+    measurements.hostState.failedStart[mode] = seen;
+  }
+
+  // ---- (g) the same failure, and no stop(): the camera comes back, the app is left and returned to.
+  for (const mode of ['behind', 'in-front']) {
+    const seen = { mode, knows, before: requestedOrientation(), pristine };
+    const failedAsMeant = await refusedStart(mode, seen, async () => {
+      seen.isCameraStartedAfterTheFailure = (await harness.call('isCameraStarted')).result?.value ?? null;
+    });
+    if (failedAsMeant) {
+      const readyOnReturn = await leaveAndReturn();
+      await sleep(1500);
+      const afterReturn = { readyOnReturn, started: (await harness.call('isCameraStarted')).result?.value === true, orientation: requestedOrientation() };
+      if (mode === 'in-front') {
+        const box = await measurePreview(`host-state-failed-start-${mode}-recovered`);
+        afterReturn.previewFound = box !== null;
+        afterReturn.previewRectangle = box && [box.width, box.height];
+        const tap = await tapPageButton();
+        afterReturn.clicks = tap.clicks;
+        afterReturn.focusRequests = tap.focusRequests;
+      } else {
+        afterReturn.background = await background(`failed-start-${mode}-recovered`);
+      }
+      afterReturn.picture = afterReturn.started ? await pictureFrom(`recovered-${mode}`) : { outcome: 'not asked', error: 'isCameraStarted() is not true', hasImage: false };
+      seen.afterReturn = afterReturn;
+      seen.stop = settled(await harness.call('stop'));
+      seen.afterStop = { orientation: requestedOrientation(), background: await background(`failed-start-${mode}-recovered-after-stop`) };
+      judged(judgeRecovery(seen));
+    }
+    measurements.hostState.failedStart[`${mode}-recovery`] = seen;
+  }
+});
+
+defineCase('redundant-stop', 'A stop() with nothing running leaves the host as it is: the orientation the activity asks for and the background of the WebView (C5, C6)', async (t) => {
+  // The reset this run makes before every case has itself called stop(): whatever a stop() without
+  // a session does to the host has then happened already, and one more would change nothing that
+  // can be seen. So the app is left by HOME and brought back first - a host that owns its
+  // orientation request and its background sets them again when it resumes - and the host is
+  // measured after that, right before the stop() and right after it.
+  device.shell('input keyevent KEYCODE_HOME');
+  await sleep(1500);
+  device.launch(appId);
+  await sleep(2500);
+  const running = (await harness.call('isCameraStarted')).result?.value ?? null;
+  const before = { orientation: requestedOrientation(), background: await webViewBackground('redundant-stop-before') };
+  // Straight through the bridge: the plugin's own stop(), whatever the page thinks is running.
+  const stop = await rawCall('stop', {});
+  const orientationAtOnce = requestedOrientation();
+  const after = { orientation: orientationAtOnce, background: await webViewBackground('redundant-stop-after'), orientationSettled: requestedOrientation() };
+  const verdict = judgeRedundantStop({ before, after, stop, hostOwned });
+  t.check({
+    id: 'host-unchanged',
+    title: `stop() with nothing running rejects with "camera already stopped" and changes neither the orientation the activity asks for nor the background of the WebView - measured after the app came back from the background, right before the stop() and right after it${hostOwned ? `; before the stop() the host has what it set for itself (${[hostOwned.orientation, hostOwned.background && `background ${hostOwned.background.join(',')}`].filter(Boolean).join(', ')})` : ''}`,
+    pass: running === false && verdict.pass,
+    actual: { isCameraStartedBefore: running, before, stop: stop.error ?? stop.outcome, after, hostOwned, problems: verdict.problems, notShown: verdict.cannotShow },
+  });
+  if (verdict.cannotShow) {
+    t.skip({ id: 'host-owned', title: 'The same against a host that sets an orientation request and a WebView background of its own (--host-owned)', reason: verdict.cannotShow });
+  }
+  measurements.redundantStop = { before, after, stop: stop.error ?? stop.outcome, hostOwned };
+});
+
 // ------------------------------------------------------------------ run
 
 let exitCode = 1;
 // The run switches automatic rotation off and turns the display. Both settings are put back when
-// it ends, however it ends.
-const rotationSettings = rememberRotation(device);
-restoreOnSignals(rotationSettings.restore);
+// it ends, however it ends - by the registry that also puts the camera app-op back, which is what
+// the signal handlers run. Registered before the first of them is written.
+cleanup.installSignalHandlers();
+// Both settings are read before anything about the device is changed - the app has not been
+// started, nothing has been written. A setting that cannot be read, or whose answer is no value of
+// that setting, cannot be put back: the run ends here, and the device is as it was found.
+let rotationSettings;
+try {
+  rotationSettings = rememberRotation(device, { strict: true });
+} catch (error) {
+  console.error(`android-camerax: ${error.message}`);
+  process.exit(2);
+}
+cleanup.register('display rotation settings', restoreRotationVerified(rotationSettings));
+/** Puts back what is still changed; what could not be put back, or not be confirmed, is said and fails the run. */
+function putBack(occasion) {
+  cleanup.runAll(occasion);
+  return cleanup.failures();
+}
 try {
   if (!device.isAppRunning(appId)) {
     device.launch(appId);
@@ -1643,7 +3078,7 @@ try {
   await attach();
   await harness.reset();
   // The display is turned by setting user_rotation, which the system follows only while automatic
-  // rotation is off. A freshly booted emulator has it on.
+  // rotation is off. A freshly booted emulator has it on. What both settings were is known (above).
   device.tryShell('settings put system accelerometer_rotation 0');
   device.tryShell('settings put system user_rotation 0');
   await sleep(500);
@@ -1671,6 +3106,11 @@ try {
       await harness.reset();
       await testCase.run(context(testCase.id));
     } catch (error) {
+      if (isTargetLost(error) || device.lost()) {
+        // Not a case that failed: the emulator instance is gone or was replaced. Nothing below may
+        // run - it would turn the display of, and start the app on, whatever answers now.
+        throw device.lost() ?? error;
+      }
       report.check({ id: `${testCase.id}/completed`, type: 'harness', title: 'The case ran to completion', pass: false, actual: String(error.message ?? error) });
       device.tryShell('settings put system user_rotation 0');
       if (!(await page.evaluate('1', { timeoutMs: 5000 }).catch(() => null))) {
@@ -1684,9 +3124,23 @@ try {
         await harness.call('stop');
       }
     }
+    if (device.lost()) {
+      // Found inside a case that went on all the same: the run does not.
+      throw device.lost();
+    }
   }
 
   writeFileSync(join(outDir, 'logcat.txt'), device.adbRaw(['logcat', '-d', '-v', 'time', '-s', `${LOG_TAG}:V`, 'CameraPreview:V', 'AndroidRuntime:E', 'Capacitor:E']));
+  // Before the report is written, so that the report says whether the device is as it was.
+  const notPutBack = putBack('the end of the run');
+  report.check({
+    id: 'cleanup/restored',
+    type: 'harness',
+    title: 'What the run changed about the device - the rotation settings, and the camera app-op where a start was made to fail - was put back and read back as it was before',
+    pass: notPutBack.length === 0,
+    actual: { device: target.serial, original: rotationSettings.original, results: cleanup.results() },
+  });
+  measurements.cleanup = cleanup.results();
   writeFileSync(join(outDir, 'measurements.json'), `${JSON.stringify(measurements, null, 1)}\n`);
   report.write(outDir, {
     device: `${info.model}, Android ${info.release} (API ${info.sdk}), ${info.abi}`,
@@ -1698,13 +3152,37 @@ try {
   });
   exitCode = report.failed().length === 0 ? 0 : 1;
 } catch (error) {
-  console.error(`android-camerax: ${error.stack ?? error}`);
+  if (isTargetLost(error)) {
+    console.error(`android-camerax: the run stops here: ${error.message}. Nothing more is asked of whatever answers as ${target.serial}`);
+  } else {
+    console.error(`android-camerax: ${error.stack ?? error}`);
+  }
   report.note(`run aborted: ${error.message ?? error}`);
+  for (const failure of putBack('a run that was aborted')) {
+    report.note(`NOT put back: ${failure.name}: ${failure.error}`);
+  }
   report.write(outDir, { deviceKey });
 } finally {
-  rotationSettings.restore();
+  // Nothing is left to do here after a run that got to its end; after anything else this is where
+  // the device is put back. A failure to do so is never the quiet end of a run.
+  const notPutBack = putBack('the end of the process');
+  for (const failure of notPutBack) {
+    console.error(`android-camerax: NOT put back: ${failure.name}: ${failure.error}`);
+  }
+  if (notPutBack.length > 0) {
+    exitCode = 1;
+  }
   page?.close();
-  device.removeForward(port);
+  if (!device.lost()) {
+    // The forwarded port belongs to the instance the run was pinned to; with that one gone there
+    // is nothing of this run to remove from whatever answers under the serial now.
+    try {
+      device.removeForward(port);
+    } catch (error) {
+      console.error(`android-camerax: ${error.message}`);
+      exitCode = 1;
+    }
+  }
 }
 
 process.exit(exitCode);

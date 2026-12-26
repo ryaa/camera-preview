@@ -15,23 +15,31 @@ import android.util.Log;
 import android.util.Rational;
 import android.util.Size;
 import android.view.Display;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import androidx.annotation.NonNull;
 import androidx.camera.core.Camera;
+import androidx.camera.core.CameraControl;
+import androidx.camera.core.CameraInfo;
 import androidx.camera.core.CameraSelector;
 import androidx.camera.core.CameraState;
+import androidx.camera.core.FocusMeteringAction;
+import androidx.camera.core.FocusMeteringResult;
 import androidx.camera.core.ImageAnalysis;
 import androidx.camera.core.ImageCapture;
 import androidx.camera.core.ImageCaptureException;
 import androidx.camera.core.ImageProxy;
+import androidx.camera.core.MeteringPoint;
 import androidx.camera.core.Preview;
 import androidx.camera.core.ResolutionInfo;
 import androidx.camera.core.SurfaceRequest;
 import androidx.camera.core.UseCase;
 import androidx.camera.core.UseCaseGroup;
 import androidx.camera.core.ViewPort;
+import androidx.camera.core.ZoomState;
 import androidx.camera.core.resolutionselector.AspectRatioStrategy;
 import androidx.camera.core.resolutionselector.ResolutionFilter;
 import androidx.camera.core.resolutionselector.ResolutionSelector;
@@ -45,6 +53,8 @@ import com.google.common.util.concurrent.ListenableFuture;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -112,14 +122,22 @@ import java.util.concurrent.TimeUnit;
  * for the session: later generations bind for it, a repeat of the request finds it served, and a
  * capture without both dimensions stays under the ceiling by scaling ({@link StillSizePolicy}).
  *
- * <p><b>Migration stage 3A.</b> Flash, opacity, gestures and recording are not built yet.
+ * <p><b>Controls.</b> The flash mode ({@link FlashControl}), the zoom ratio ({@link ZoomPolicy}) and
+ * the opacity belong to the session and are applied again to every generation of the same lens: a
+ * rebind for rotation, a resume or a larger still stream keeps them, a flip resets flash and zoom,
+ * a new session starts from the defaults. A torch or zoom request is answered by the camera later;
+ * only the answer to the newest request of the generation it was made on counts, and a capture
+ * that waited for a larger still stream resumes when those answers are in. Pinch and tap are seen
+ * through the window ({@link PreviewTouchObserver}) and act only inside the preview rectangle.
+ *
+ * <p><b>Migration stage 3B.</b> Recording is not built yet.
  */
 final class CameraXPreviewSession {
 
     static final String TAG = "CameraXPreviewSession";
 
     /** Appears once per session in the log, so a run can show which backend was in use. */
-    static final String BACKEND_MARKER = "backend=camerax stage=3a";
+    static final String BACKEND_MARKER = "backend=camerax stage=3b";
 
     /**
      * Quality of the JPEG the camera produces, a constant of every still use case. The caller's
@@ -145,6 +163,37 @@ final class CameraXPreviewSession {
     static final String ERROR_SWITCHED_BEFORE_SAMPLE = "camera was switched before the capture sample completed";
     static final String ERROR_RESTARTED_BEFORE_SAMPLE = "camera preview was restarted before the capture sample completed";
     static final String ERROR_FAILED_BEFORE_SAMPLE = "camera preview failed before the capture sample completed";
+
+    static final String ERROR_PAUSED_BEFORE_FLASH = "camera preview was paused before the flash mode was set";
+    static final String ERROR_DESTROYED_BEFORE_FLASH = "camera preview was destroyed before the flash mode was set";
+    static final String ERROR_SWITCHED_BEFORE_FLASH = "camera was switched before the flash mode was set";
+    static final String ERROR_RESTARTED_BEFORE_FLASH = "camera preview was restarted before the flash mode was set";
+    static final String ERROR_FAILED_BEFORE_FLASH = "camera preview failed before the flash mode was set";
+
+    /**
+     * How long the camera has to answer a request to light or to put out the torch. The request is
+     * a few frames' work; a camera that says nothing for this long is not going to.
+     */
+    static final long FLASH_CHANGE_TIMEOUT_MS = 5_000L;
+    /**
+     * How long the camera of a generation that was bound for a session with a lit torch or a zoom
+     * has, from that generation's first frame on, to bring them back. Before the first frame the
+     * camera cannot answer, and the wait for that frame has its own bound; after it, a camera that
+     * says nothing for this long is not going to.
+     */
+    static final long CONTROLS_RESTORE_TIMEOUT_MS = 5_000L;
+
+    /** The capture that waited for a larger still stream found the zoom it was framed with gone. */
+    static final String ERROR_ZOOM_NOT_RESTORED = StillPipeline.ERROR_PREFIX + "the zoom could not be restored on the larger still stream";
+    /** The same for the torch it was framed in the light of. */
+    static final String ERROR_TORCH_NOT_RESTORED =
+        StillPipeline.ERROR_PREFIX + "the torch could not be restored on the larger still stream";
+    /** The capture was asked for while a camera that was bound again was still being brought back to the zoom, and it could not be. */
+    static final String ERROR_ZOOM_NOT_RESTORED_AFTER_REBIND =
+        StillPipeline.ERROR_PREFIX + "the zoom could not be restored after the camera was bound again";
+    /** The same for the torch. */
+    static final String ERROR_TORCH_NOT_RESTORED_AFTER_REBIND =
+        StillPipeline.ERROR_PREFIX + "the torch could not be restored after the camera was bound again";
     /** The reduced use-case set: the preview view had no picture to give. */
     static final String ERROR_SAMPLE_NO_VIEW_FRAME = "captureSample could not obtain a frame";
     /** The prefixes the Camera1 backend used for a sample that failed while it was made, or could not be started. */
@@ -169,6 +218,27 @@ final class CameraXPreviewSession {
         void onSampleTaken(String value);
 
         void onSampleTakenError(String message);
+
+        void onFlashModeSet();
+
+        void onFlashModeError(String message);
+
+        /**
+         * The preview of this session has failed - its start, a camera switch, or its camera after
+         * it was running - and the session, which stays attached, shows nothing. Called once per
+         * failure, before the call that waited is rejected; never for a pause, a stop, a start
+         * that a camera switch replaced, or after the session was closed. The host takes back what
+         * it gave the preview.
+         *
+         * @param session the session that failed, so that a listener can tell it from another one
+         */
+        void onPreviewFailed(CameraXPreviewSession session);
+
+        /**
+         * The session that reported {@link #onPreviewFailed} shows frames again, after the host was
+         * in the background. Called before a call that waits for those frames is resolved.
+         */
+        void onPreviewRecovered(CameraXPreviewSession session);
     }
 
     /** The options of {@code start()} the session needs. */
@@ -179,12 +249,33 @@ final class CameraXPreviewSession {
         final boolean storeToFile;
         /** {@code disableExifHeaderStripping}. */
         final boolean exifPreserving;
+        /** {@code toBack}: the preview lies under the WebView instead of over it. */
+        final boolean toBack;
+        /** {@code enableOpacity}: {@code setOpacity()} changes the alpha of the preview. */
+        final boolean enableOpacity;
+        /** {@code enableZoom}: a pinch on the preview zooms and a tap on it focuses. */
+        final boolean enableZoom;
 
         Config(boolean frontCamera, PreviewGeometry.Request rectangle, boolean storeToFile, boolean exifPreserving) {
+            this(frontCamera, rectangle, storeToFile, exifPreserving, false, false, false);
+        }
+
+        Config(
+            boolean frontCamera,
+            PreviewGeometry.Request rectangle,
+            boolean storeToFile,
+            boolean exifPreserving,
+            boolean toBack,
+            boolean enableOpacity,
+            boolean enableZoom
+        ) {
             this.frontCamera = frontCamera;
             this.rectangle = rectangle;
             this.storeToFile = storeToFile;
             this.exifPreserving = exifPreserving;
+            this.toBack = toBack;
+            this.enableOpacity = enableOpacity;
+            this.enableZoom = enableZoom;
         }
     }
 
@@ -193,6 +284,51 @@ final class CameraXPreviewSession {
      * passes anything else.
      */
     static class Hooks {
+
+        /** Stands in for the camera's answer to "does this lens have a flash unit". */
+        boolean hasFlashUnit(boolean reported) {
+            return reported;
+        }
+
+        /** The request to light or to put out the torch; a test answers it in its own time, or not at all. */
+        ListenableFuture<Void> enableTorch(CameraControl control, boolean on) {
+            return control.enableTorch(on);
+        }
+
+        /** How long a torch request is waited for. */
+        long flashChangeTimeoutMs() {
+            return FLASH_CHANGE_TIMEOUT_MS;
+        }
+
+        /** How long, from its first frame on, a generation is given to bring the torch and the zoom back. */
+        long controlsRestoreTimeoutMs() {
+            return CONTROLS_RESTORE_TIMEOUT_MS;
+        }
+
+        /** The request for a zoom ratio. */
+        ListenableFuture<Void> setZoomRatio(CameraControl control, float ratio) {
+            return control.setZoomRatio(ratio);
+        }
+
+        /** Stands in for the zoom range of the lens. @return {min, max} */
+        float[] zoomRange(float min, float max) {
+            return new float[] { min, max };
+        }
+
+        /** Stands in for what the camera says about its zoom; null is a camera that says nothing. */
+        ZoomState zoomState(ZoomState reported) {
+            return reported;
+        }
+
+        /** Stands in for the camera's answer to "can you focus or meter there". */
+        boolean isFocusMeteringSupported(CameraInfo info, FocusMeteringAction action) {
+            return info.isFocusMeteringSupported(action);
+        }
+
+        /** The request to focus and meter for a point of the preview. */
+        ListenableFuture<FocusMeteringResult> startFocusAndMetering(CameraControl control, FocusMeteringAction action) {
+            return control.startFocusAndMetering(action);
+        }
 
         /** Called before each bind attempt; throwing makes that attempt fail. */
         void beforeBind(BindLadder.Configuration configuration) throws Exception {}
@@ -446,6 +582,53 @@ final class CameraXPreviewSession {
         boolean analysisFrameSeen;
         boolean sampleInFlight;
 
+        /** The flash mode in force, as the JavaScript API names it. */
+        String flashMode = "off";
+        boolean flashUnit;
+        boolean flashChangePending;
+        /** {@code ImageCapture.getFlashMode()} of the bound still use case, -1 without one. */
+        int captureFlashMode = -1;
+        /** {@code TorchState} as the camera reports it, -1 when it does not. */
+        int torchState = -1;
+        float zoomRatio = Float.NaN;
+        float zoomMin = Float.NaN;
+        float zoomMax = Float.NaN;
+        /**
+         * Whether {@link #zoomMin} and {@link #zoomMax} are what the lens said. False when the
+         * camera gave no zoom state: the two are then the fixed 1..1 the session works with in
+         * that case, which says nothing about the lens.
+         */
+        boolean zoomRangeMeasured;
+        /** The ratio the session would bring a new generation of the same lens to, NaN for none. */
+        float zoomRemembered = Float.NaN;
+        long zoomRequests;
+        long focusRequests;
+        long focusUnsupported;
+        /** The last tap that asked for focus, in the pixels of the preview view. */
+        float focusX = Float.NaN;
+        float focusY = Float.NaN;
+        String focusOutcome;
+        boolean controlsRestoring;
+        /** What is known about the torch of the camera that is bound: CONFIRMED, RESTORING or UNCONFIRMED. */
+        String torchLight;
+        /** The parked capture waits for the torch and the zoom of the generation it was asked on. */
+        boolean captureWaitsForControls;
+        /** How often the still use case was asked for a picture: a call that is rejected before that adds nothing. */
+        long shutterCalls;
+        boolean opacityEnabled;
+        /** What {@code setOpacity} asked for; in force only with {@code opacityEnabled}. */
+        float opacity = 1f;
+        /** The alpha the preview view has, NaN without a view. */
+        float viewAlpha = Float.NaN;
+        boolean gesturesEnabled;
+        boolean touchObserverInFront;
+        boolean containerClickable;
+        /** The preview failed and has not come back: the listener was told, and the empty container takes no touch. */
+        boolean hostReleased;
+        /** Where the container is among the children of its parent, -1 when it is not there. */
+        int containerIndex = -1;
+        boolean captureWaitsForFlash;
+
         @Override
         public String toString() {
             return (
@@ -565,6 +748,19 @@ final class CameraXPreviewSession {
         int height;
         int rotation;
         Slot slot;
+        /** The torch of the generation before this one is being lit again; nobody may take a picture yet. */
+        boolean torchRestorePending;
+        /** What {@link FlashControl} calls that restoration; 0 when none is under way on this generation. */
+        long torchRestoreToken;
+        /** The same for its zoom ratio. What becomes of either is not kept here: see {@link ParkedCapture#zoomLost}. */
+        boolean zoomRestorePending;
+        /** Ends the wait for the two above. Armed with this generation's first frame, gone with the generation. */
+        Runnable controlsRestoreDeadline;
+        /** Counts the zoom requests of this generation; the camera only answers the last one in earnest. */
+        long zoomSequence;
+        /** The ratio last asked for, NaN when the camera was never asked. */
+        float zoomRequested = Float.NaN;
+        long focusSequence;
         LiveData<CameraState> cameraStateSource;
         Observer<CameraState> cameraStateObserver;
 
@@ -638,6 +834,9 @@ final class CameraXPreviewSession {
         final String cameraKey;
         /** How long the call waited for a larger still stream before it was accepted; -1 when it did not. */
         final long waitedForStillStreamMs;
+        /** The flash mode and the zoom ratio in force when the shutter was asked for; reported with the picture. */
+        final String flashMode;
+        final float zoomRatio;
         /** The job that writes the picture's files, once the still thread has created it. */
         volatile StillImageProcessor.Job job;
 
@@ -650,7 +849,9 @@ final class CameraXPreviewSession {
             int rectangleWidth,
             int rectangleHeight,
             String cameraKey,
-            long waitedForStillStreamMs
+            long waitedForStillStreamMs,
+            String flashMode,
+            float zoomRatio
         ) {
             this.token = token;
             this.number = number;
@@ -661,6 +862,8 @@ final class CameraXPreviewSession {
             this.rectangleHeight = rectangleHeight;
             this.cameraKey = cameraKey;
             this.waitedForStillStreamMs = waitedForStillStreamMs;
+            this.flashMode = flashMode;
+            this.zoomRatio = zoomRatio;
         }
     }
 
@@ -686,11 +889,37 @@ final class CameraXPreviewSession {
         final long deadlineAtMs;
         /** The generation whose readiness resumes the call. */
         long generation = UNASSIGNED;
+        /** The call waits for a flash mode change to be answered, not for a generation. */
+        boolean waitsForFlash;
+        /**
+         * The call waits on the generation it was asked on, which shows frames already, for the
+         * torch and the zoom that generation is still being brought back to - not for a larger
+         * still stream.
+         */
+        boolean waitsForControls;
+        /**
+         * Why this call is not going to be a picture, or null: the zoom the session had when the
+         * call was made could not be brought back while the call waited. It is the rejection the
+         * call gets, and it is the call's own. Whatever the call waits for when the camera gives
+         * up - a flash mode change, the answers of a camera that was bound again, a larger still
+         * stream - it is written here, and a call that goes from one wait to the next is this one
+         * object throughout, so that the order in which the camera answers decides nothing.
+         * Nothing of the kind is kept with the generation: a call that is made afterwards was made
+         * with what is in force then, and finds nothing.
+         */
+        String zoomLost;
+        /** The same for the torch the call was asked for in the light of. */
+        String torchLost;
 
         ParkedCapture(StillCaptureOptions options, long parkedAt, long deadlineAtMs) {
             this.options = options;
             this.parkedAt = parkedAt;
             this.deadlineAtMs = deadlineAtMs;
+        }
+
+        /** @return the rejection this call gets for what it lost while it waited - the zoom before the torch - or null */
+        String lostControl() {
+            return zoomLost != null ? zoomLost : torchLost;
         }
 
         /** The deadline is a point in time, not a place in a queue. */
@@ -719,6 +948,8 @@ final class CameraXPreviewSession {
 
     private final Activity activity;
     private final ViewGroup parent;
+    /** The view the preview goes under with {@code toBack}: the WebView. Null when there is none. */
+    private final View anchor;
     private final Config config;
     private final Listener listener;
     private final Hooks hooks;
@@ -767,7 +998,54 @@ final class CameraXPreviewSession {
     /** The accepted capture, until it is delivered or aborted. Main thread only. */
     private ActiveCapture activeCapture;
     private boolean geometryChangedDuringCapture;
-    private boolean ignoredOptionsLogged;
+    private final FlashControl flash = new FlashControl();
+    private Runnable flashDeadlineWakeUp;
+    /** The generation the torch request in flight was made to, and whether it asked for light. */
+    private Bound flashGeneration;
+    private boolean flashLightsTorch;
+    private final ZoomPolicy.Memory zoomMemory = new ZoomPolicy.Memory();
+    /** Whether the container takes the touches on a preview that is shown: on top of the page, with enableZoom. */
+    private boolean containerTakesTouches;
+    /** True from a failure that left this session attached with nothing to show until it shows frames again. */
+    private boolean hostReleased;
+    private long zoomRequestCount;
+    private long focusRequestCount;
+    /** Counted on the thread that asks the still use case for a picture. */
+    private final java.util.concurrent.atomic.AtomicLong shutterCallCount = new java.util.concurrent.atomic.AtomicLong();
+    private long focusUnsupportedCount;
+    private float lastFocusX = Float.NaN;
+    private float lastFocusY = Float.NaN;
+    private String lastFocusOutcome;
+    /** What {@code setOpacity} last asked for. Only ever applied with {@code enableOpacity}. */
+    private float opacity = 1f;
+    private PreviewTouchObserver touchObserver;
+    private GestureClassifier gestures;
+    private Bound pinchGeneration;
+    private float pinchStartRatio = 1f;
+    private int pinchRequests;
+    private final int[] windowLocation = new int[2];
+    private final PreviewTouchObserver.Listener touchListener = this::onWindowTouch;
+    private final GestureClassifier.Sink gestureSink = new GestureClassifier.Sink() {
+        @Override
+        public void onPinchStart() {
+            beginPinch();
+        }
+
+        @Override
+        public void onPinch(float spanAtStart, float span) {
+            pinchTo(spanAtStart, span);
+        }
+
+        @Override
+        public void onPinchEnd() {
+            endPinch();
+        }
+
+        @Override
+        public void onTap(float x, float y) {
+            focusAt(x, y);
+        }
+    };
     private long captureCount;
     /** A capture that waits for a larger still stream; never set while a capture is in flight. Main thread only. */
     private ParkedCapture parkedCapture;
@@ -805,8 +1083,17 @@ final class CameraXPreviewSession {
     };
 
     CameraXPreviewSession(Activity activity, ViewGroup parent, Config config, Listener listener, Hooks hooks) {
+        this(activity, parent, null, config, listener, hooks);
+    }
+
+    /**
+     * @param anchor the child of {@code parent} the preview is put under when the session is
+     *        started with {@code toBack}; null for a preview that is always put on top
+     */
+    CameraXPreviewSession(Activity activity, ViewGroup parent, View anchor, Config config, Listener listener, Hooks hooks) {
         this.activity = activity;
         this.parent = parent;
+        this.anchor = anchor;
         this.config = config;
         this.listener = listener;
         this.hooks = hooks != null ? hooks : new Hooks();
@@ -842,6 +1129,12 @@ final class CameraXPreviewSession {
                 config.storeToFile +
                 " exifPreserving=" +
                 config.exifPreserving +
+                " toBack=" +
+                config.toBack +
+                " enableOpacity=" +
+                config.enableOpacity +
+                " enableZoom=" +
+                config.enableZoom +
                 " density=" +
                 density +
                 " sdk=" +
@@ -864,7 +1157,32 @@ final class CameraXPreviewSession {
         layout = PreviewGeometry.layoutFor(config.rectangle, density);
         container = new FrameLayout(activity);
         container.addOnLayoutChangeListener(layoutListener);
-        parent.addView(container, layoutParams(layout));
+        // Under the WebView the preview goes in right below it and nothing else moves: when the
+        // container is taken out again the host's views are in the order they were in. (Bringing
+        // the WebView to the front instead, as the Camera1 backend did, moved it over every other
+        // view of the host for good.)
+        int under = config.toBack && anchor != null && anchor.getParent() == parent ? parent.indexOfChild(anchor) : -1;
+        if (under >= 0) {
+            parent.addView(container, under, layoutParams(layout));
+        } else {
+            parent.addView(container, layoutParams(layout));
+        }
+        if (config.enableZoom) {
+            // On top of the WebView a touch on the preview is the preview's, as it was with
+            // Camera1: it does not also go to whatever the page has underneath. The container takes
+            // no focus and no key, so BACK and the keyboard stay where they are.
+            containerTakesTouches = !config.toBack || under < 0;
+            container.setClickable(containerTakesTouches);
+            gestures = new GestureClassifier(
+                gestureSink,
+                ViewConfiguration.get(activity).getScaledTouchSlop(),
+                ViewConfiguration.getLongPressTimeout()
+            );
+            touchObserver = PreviewTouchObserver.attach(activity.getWindow(), touchListener);
+            if (touchObserver == null) {
+                Log.w(TAG, "enableZoom: the window has no callback to see touches through; pinch and tap are not available");
+            }
+        }
 
         DisplayManager displayManager = (DisplayManager) activity.getSystemService(Context.DISPLAY_SERVICE);
         if (displayManager != null) {
@@ -920,6 +1238,15 @@ final class CameraXPreviewSession {
             endActiveCapture();
             endSample();
         }
+        // After a stop the bridge has answered the flash call itself; after a destruction nobody has.
+        abortFlash(destroyed ? ERROR_DESTROYED_BEFORE_FLASH : null);
+        releaseTorchForTeardown(current);
+        if (touchObserver != null) {
+            touchObserver.detach();
+            touchObserver = null;
+        }
+        cancelGestures();
+        gestures = null;
         GenerationEvidence.Cancellation cancellation = evidence.shutDown();
         // Only the session's own timers and its geometry check are cancelled. The handler is not
         // cleared wholesale: the outcome of a capture that the still thread has already handed
@@ -993,6 +1320,8 @@ final class CameraXPreviewSession {
         // in flight are settled before the camera goes away.
         abortCapture(ERROR_PAUSED_BEFORE_CAPTURE);
         abortSample(ERROR_PAUSED_BEFORE_SAMPLE);
+        abortFlash(ERROR_PAUSED_BEFORE_FLASH);
+        releaseTorchForTeardown(current);
 
         GenerationEvidence.Cancellation cancellation = evidence.pause();
         event("host paused");
@@ -1085,6 +1414,11 @@ final class CameraXPreviewSession {
         abortCapture(ERROR_SWITCHED_BEFORE_CAPTURE);
         // A sample does not hold a flip back; the switch ends it.
         abortSample(ERROR_SWITCHED_BEFORE_SAMPLE);
+        abortFlash(ERROR_SWITCHED_BEFORE_FLASH);
+        // The other lens has its own flash unit, or none, and its own zoom range: nothing of this
+        // one's is carried over, and nothing is answered for it from here on.
+        flash.onLensReleased();
+        zoomMemory.forget();
         front = target;
         openGeneration(GenerationEvidence.Reason.FLIP);
         pump();
@@ -1098,6 +1432,7 @@ final class CameraXPreviewSession {
      */
     private Bound openGeneration(GenerationEvidence.Reason reason) {
         Bound previous = current;
+        abortFlash(ERROR_RESTARTED_BEFORE_FLASH);
         // A sample belongs to the generation it was admitted on. Whatever replaces that generation
         // ends it, once, before anything of the generation is touched.
         abortSample(ERROR_RESTARTED_BEFORE_SAMPLE);
@@ -1209,6 +1544,7 @@ final class CameraXPreviewSession {
         g.bound = true;
         evidence.onBound(g.id.generation);
         event("bound g" + g.id.generation + " " + g.configuration);
+        applyControls(g);
         Log.i(TAG, "bound " + snapshot() + " density=" + density + " " + describeSelectors(g));
     }
 
@@ -1292,6 +1628,17 @@ final class CameraXPreviewSession {
      * so anything else the host application has bound keeps running - and its view is removed.
      */
     private void retire(Bound g) {
+        // A pinch or a tap in progress, and whatever the camera still owes this generation.
+        cancelGestures();
+        // A restoration belongs to the binding it was asked of. Its timer goes with it, and its
+        // answer, should the camera still give one, finds neither a token nor a generation.
+        cancelControlsRestoreDeadline(g);
+        g.torchRestorePending = false;
+        g.torchRestoreToken = 0L;
+        g.zoomRestorePending = false;
+        flash.onBindingRetired();
+        g.zoomSequence++;
+        g.focusSequence++;
         stopObservingCameraState(g);
         retireSlot(g);
         if (g.tap != null) {
@@ -1357,6 +1704,39 @@ final class CameraXPreviewSession {
     private void releaseAfterFailure(Bound g) {
         g.failed = true;
         retire(g);
+        releaseHost();
+    }
+
+    /**
+     * The session has failed and stays attached with nothing to show. What it holds of the host
+     * is given back now, not at a stop that may never come: its container, which is empty, stops
+     * taking the touches of the page under it, and the listener is told so that it can undo what
+     * the start did to the host. Once per failure; a session that fails again before it has shown
+     * a frame has nothing more to give back.
+     */
+    private void releaseHost() {
+        if (closed || hostReleased) {
+            return;
+        }
+        hostReleased = true;
+        if (container != null) {
+            container.setClickable(false);
+        }
+        event("host released: the preview failed");
+        listener.onPreviewFailed(this);
+    }
+
+    /** The failed session shows frames again: it takes back what a preview needs. */
+    private void reclaimHost() {
+        if (closed || !hostReleased) {
+            return;
+        }
+        hostReleased = false;
+        if (container != null) {
+            container.setClickable(containerTakesTouches);
+        }
+        event("host taken back: the preview shows frames again");
+        listener.onPreviewRecovered(this);
     }
 
     private void unbindQuietly(UseCase... useCases) {
@@ -1415,6 +1795,9 @@ final class CameraXPreviewSession {
         final PreviewView view = new PreviewView(activity);
         view.setImplementationMode(PreviewView.ImplementationMode.COMPATIBLE);
         view.setScaleType(PreviewView.ScaleType.FILL_CENTER);
+        // The opacity is the session's, not a view's: a view that replaces another one starts
+        // with it.
+        view.setAlpha(config.enableOpacity ? opacity : 1f);
 
         final Slot slot = new Slot(decision.token, view, request);
         slot.observer = (state) -> deliverStreamState(slot.token, state);
@@ -1439,6 +1822,9 @@ final class CameraXPreviewSession {
         if (slot == null) {
             return;
         }
+        // A touch that went down on this view does not end on the one that replaces it: a finger
+        // that lifts there has not tapped it, and a pinch does not carry over.
+        cancelGestures();
         slot.source.removeObserver(slot.observer);
         // Has no effect on a request that was answered; refuses one that never was.
         slot.request.willNotProvideSurface();
@@ -1489,6 +1875,8 @@ final class CameraXPreviewSession {
         cancelRecoveryWakeUp();
         event("ready g" + token.generation + "." + token.slot + " session " + token.session);
         Log.i(TAG, "preview ready: " + snapshot());
+        // A session that had failed is a preview again, before anybody is told that it is ready.
+        reclaimHost();
 
         switch (settlement) {
             case START:
@@ -1503,23 +1891,13 @@ final class CameraXPreviewSession {
                 Log.d(TAG, "preview session " + token.session + " became ready with no operation waiting on it");
                 break;
         }
+        // From its first frame on the camera can answer for the torch and the zoom it was asked
+        // to bring back at the bind: the wait for those answers is bounded from here.
+        armControlsRestoreDeadline(current);
         // A capture that waited for this generation's larger still stream is admitted now, like
         // any other capture. Only the readiness of the generation it is parked on gets here: an
         // event of anything older was dropped above.
-        ParkedCapture parked = parkedCapture;
-        if (parked != null && parked.generation == token.generation && parked.isPastDeadline(clock.nowMs())) {
-            // Ready, but after the call's bound - its wake-up is due and has not run yet because
-            // this was queued before it. The call is rejected as that wake-up would reject it: no
-            // picture is taken for a caller who was to have an answer by now. The preview that has
-            // just become ready stays as it is.
-            expireParkedCapture(parked);
-        } else if (parked != null && parked.generation == token.generation) {
-            parkedCapture = null;
-            cancelParkedCaptureDeadline();
-            long waited = SystemClock.elapsedRealtime() - parked.parkedAt;
-            event("capture resumed on g" + token.generation + " after " + waited + " ms");
-            shoot(parked.options, waited);
-        }
+        continueParkedCapture();
         // The device may have been turned while this generation was being bound.
         requestGeometryCheck();
     }
@@ -1531,6 +1909,8 @@ final class CameraXPreviewSession {
         Bound g = current;
         if (g != null) {
             releaseAfterFailure(g);
+        } else {
+            releaseHost();
         }
         notifyFailure(operation, ERROR_TIMEOUT);
     }
@@ -1558,6 +1938,8 @@ final class CameraXPreviewSession {
             releaseAfterFailure(g);
             // The camera never became available to this session.
             g.cameraReported = false;
+        } else {
+            releaseHost();
         }
         notifyFailure(toOperation(settlement), message);
     }
@@ -1835,14 +2217,199 @@ final class CameraXPreviewSession {
             reportCaptureError(CaptureCoordinator.ERROR_CAPTURE_IN_PROGRESS);
             return;
         }
+        if (
+            flash.isChangePending() &&
+            // A torch call that waits for a restoration has asked the camera for nothing. The
+            // picture waits for the restoration itself, below, and is not taken if that fails.
+            !flash.isAwaitingRestore() &&
+            !captureCoordinator.isCaptureInProgress() &&
+            captureCoordinator.checkCanCapture(hasCamera(), isPreviewReady(), hostResumed) == null
+        ) {
+            // The torch is on its way on or off. A picture taken now would be taken in whatever
+            // light there happens to be; the call waits for the camera's answer instead - the few
+            // frames that takes - and is then taken with the mode that is in force, whichever way
+            // the change went. With Camera1 the two calls ran one after the other as well.
+            parkForFlashChange(options);
+            return;
+        }
+        admitCapture(options, null);
+    }
+
+    /**
+     * @param earlier the wait this call has already been through, or null; a second wait does not
+     *        give it a second deadline
+     */
+    private void admitCapture(StillCaptureOptions options, ParkedCapture earlier) {
         final Bound g = current;
         // Only a call that would be admitted now can ask for a larger still stream; every other
         // one is refused below with the reason it has always been refused with.
-        if (captureCoordinator.checkCanCapture(hasCamera(), isPreviewReady(), hostResumed) == null && needsLargerStillStream(g, options)) {
-            parkForLargerStillStream(g, options);
+        boolean admissible = captureCoordinator.checkCanCapture(hasCamera(), isPreviewReady(), hostResumed) == null;
+        if (admissible && needsLargerStillStream(g, options)) {
+            parkForLargerStillStream(g, options, earlier);
+            return;
+        }
+        if (admissible && g != null && (g.torchRestorePending || g.zoomRestorePending)) {
+            // This generation shows frames, but its camera has not answered yet for the torch or
+            // the zoom of the one before it - after a resume, a turn, a replaced rectangle. A
+            // picture taken now would be taken without the light, or at another zoom, than the
+            // session says it has. It waits for the answers, which are bounded, like a picture
+            // that waits for a larger still stream does.
+            parkForControls(g, options, earlier);
             return;
         }
         shoot(options, -1L);
+    }
+
+    /**
+     * Holds the call on the generation it was asked on until the camera has answered for the torch
+     * and the zoom. No capture token exists yet, and no generation is begun.
+     */
+    private void parkForControls(Bound g, StillCaptureOptions options, ParkedCapture earlier) {
+        // A torch or a zoom that could not be brought back before this call was made is not what
+        // the call was asked with: the mode and the ratio in force now are. Only what fails
+        // while the call waits rejects it, and that is written on the call, not on the generation.
+        // A call that has waited before - for a flash mode change - is the same call still: it
+        // keeps the bound it was given when it was accepted.
+        final ParkedCapture parked =
+            earlier != null
+                ? earlier
+                : new ParkedCapture(options, SystemClock.elapsedRealtime(), clock.nowMs() + GenerationEvidence.PREVIEW_READY_TIMEOUT_MS);
+        parked.generation = g.id.generation;
+        parked.waitsForControls = true;
+        parkedCapture = parked;
+        captureStarts++;
+        scheduleParkedCaptureDeadline(parked);
+        event(
+            "capture parked on g" +
+                g.id.generation +
+                " until the" +
+                (g.zoomRestorePending ? " zoom" : "") +
+                (g.torchRestorePending ? " torch" : "") +
+                " is restored"
+        );
+    }
+
+    private void parkForFlashChange(StillCaptureOptions options) {
+        final ParkedCapture parked = new ParkedCapture(
+            options,
+            SystemClock.elapsedRealtime(),
+            clock.nowMs() + GenerationEvidence.PREVIEW_READY_TIMEOUT_MS
+        );
+        parked.waitsForFlash = true;
+        parkedCapture = parked;
+        captureStarts++;
+        scheduleParkedCaptureDeadline(parked);
+        event("capture waits for the flash mode change");
+    }
+
+    /** The flash mode change a capture waited for was answered, one way or the other. */
+    private void continueCaptureAfterFlash() {
+        ParkedCapture parked = parkedCapture;
+        if (parked == null || !parked.waitsForFlash) {
+            return;
+        }
+        if (parked.isPastDeadline(clock.nowMs())) {
+            expireParkedCapture(parked);
+            return;
+        }
+        if (rejectForLostControl(parked)) {
+            // The flash call has its own answer already. The picture was asked for at a zoom the
+            // camera then failed to bring back, while the call waited here: that the answer for
+            // the flash came after it changes nothing.
+            return;
+        }
+        parkedCapture = null;
+        cancelParkedCaptureDeadline();
+        parked.waitsForFlash = false;
+        event("capture continues after the flash mode change, " + (SystemClock.elapsedRealtime() - parked.parkedAt) + " ms");
+        admitCapture(parked.options, parked);
+    }
+
+    /**
+     * Resumes the capture that waits for the current generation, once that generation shows
+     * frames and the camera has answered for the torch and the zoom it was brought back to. The
+     * picture is the one that was framed when the shutter was pressed, or it is not taken.
+     */
+    private void continueParkedCapture() {
+        ParkedCapture parked = parkedCapture;
+        Bound g = current;
+        if (closed || parked == null || parked.waitsForFlash || g == null || parked.generation != g.id.generation || !isPreviewReady()) {
+            return;
+        }
+        if (parked.isPastDeadline(clock.nowMs())) {
+            // The wake-up for the deadline is queued behind whatever runs now; the time is up all
+            // the same.
+            expireParkedCapture(parked);
+            return;
+        }
+        if (g.torchRestorePending || g.zoomRestorePending) {
+            event(
+                "capture on g" +
+                    g.id.generation +
+                    " waits for the" +
+                    (g.zoomRestorePending ? " zoom" : "") +
+                    (g.torchRestorePending ? " torch" : "") +
+                    " to be restored"
+            );
+            return;
+        }
+        if (rejectForLostControl(parked)) {
+            return;
+        }
+        parkedCapture = null;
+        cancelParkedCaptureDeadline();
+        long waited = SystemClock.elapsedRealtime() - parked.parkedAt;
+        event("capture resumed on g" + g.id.generation + " after " + waited + " ms");
+        shoot(parked.options, parked.waitsForControls ? -1L : waited);
+    }
+
+    /**
+     * The camera of {@code g} could not bring back the zoom, or the torch, of the session: the
+     * request failed, ran out of time, or - the torch - cannot even be made on a camera that says
+     * it has no flash unit. A capture that waits at this moment was asked for with it, whatever it
+     * waits for, and is told so when its wait ends; that is written on the call here. When nobody
+     * waits there is nothing to write: the next call is made with what is in force then.
+     */
+    private void onRestorationLost(Bound g, boolean zoom) {
+        ParkedCapture parked = parkedCapture;
+        if (parked == null) {
+            return;
+        }
+        // The call either waits for this generation because the generation was begun for its
+        // larger still stream, or it was made on this generation after the camera was bound again
+        // (and waits there for these answers, or - belonging to no generation - for a flash call).
+        boolean forItsStillStream = !parked.waitsForControls && parked.generation == g.id.generation;
+        if (zoom) {
+            if (parked.zoomLost == null) {
+                parked.zoomLost = forItsStillStream ? ERROR_ZOOM_NOT_RESTORED : ERROR_ZOOM_NOT_RESTORED_AFTER_REBIND;
+            }
+        } else if (parked.torchLost == null) {
+            parked.torchLost = forItsStillStream ? ERROR_TORCH_NOT_RESTORED : ERROR_TORCH_NOT_RESTORED_AFTER_REBIND;
+        }
+        event("the capture that waits lost its " + (zoom ? "zoom" : "torch") + " on g" + g.id.generation);
+    }
+
+    /**
+     * Ends the wait of a call that has lost the zoom or the torch it was asked for with. The
+     * picture would not be the one that was asked for, and it is not taken at a ratio or with a
+     * mode nobody chose instead: the call is told, once, before the shutter and before anything is
+     * written, and the next one is taken with what is in force then.
+     *
+     * @return true when the call was rejected
+     */
+    private boolean rejectForLostControl(ParkedCapture parked) {
+        String reason = parked.lostControl();
+        if (reason == null) {
+            return false;
+        }
+        Log.e(
+            TAG,
+            "the capture that waited is not taken: the " +
+                (parked.zoomLost != null ? "zoom it was framed with" : "torch it was asked for with") +
+                " could not be restored"
+        );
+        abortCapture(reason);
+        return true;
     }
 
     /**
@@ -1906,7 +2473,7 @@ final class CameraXPreviewSession {
      * Begins a generation with a still stream chosen for the raised requirement and holds the call
      * until that generation is ready. No capture token exists yet.
      */
-    private void parkForLargerStillStream(Bound g, StillCaptureOptions options) {
+    private void parkForLargerStillStream(Bound g, StillCaptureOptions options, ParkedCapture earlier) {
         ResolutionInfo info = g.capture.getResolutionInfo();
         Log.i(
             TAG,
@@ -1926,22 +2493,13 @@ final class CameraXPreviewSession {
         // take to show its first frame. A camera that asks for another surface gives the generation
         // a new wait of its own; it does not give this call more time. The wake-up below and the
         // readiness that would resume the call both go by this one value.
-        final ParkedCapture parked = new ParkedCapture(
-            options,
-            SystemClock.elapsedRealtime(),
-            clock.nowMs() + GenerationEvidence.PREVIEW_READY_TIMEOUT_MS
-        );
+        final ParkedCapture parked =
+            earlier != null
+                ? earlier
+                : new ParkedCapture(options, SystemClock.elapsedRealtime(), clock.nowMs() + GenerationEvidence.PREVIEW_READY_TIMEOUT_MS);
         parkedCapture = parked;
         captureStarts++;
-        cancelParkedCaptureDeadline();
-        parkedCaptureDeadline = () -> {
-            parkedCaptureDeadline = null;
-            if (parkedCapture == parked) {
-                expireParkedCapture(parked);
-            }
-        };
-        // The same clock the deadline was computed with.
-        main.postAtTime(parkedCaptureDeadline, parked.deadlineAtMs);
+        scheduleParkedCaptureDeadline(parked);
         // Ends a sample in flight, retires the generation, and arms the bounded wait of a
         // generation nobody else waits for: when that runs out the session has failed, and the
         // parked call is rejected with it.
@@ -1956,10 +2514,27 @@ final class CameraXPreviewSession {
      * with the message of a preview that failed before the capture. Nothing else changes - the
      * generation the call waited for goes on to become ready, or to fail, by its own rules.
      */
+    private void scheduleParkedCaptureDeadline(final ParkedCapture parked) {
+        cancelParkedCaptureDeadline();
+        parkedCaptureDeadline = () -> {
+            parkedCaptureDeadline = null;
+            if (parkedCapture == parked) {
+                expireParkedCapture(parked);
+            }
+        };
+        // The same clock the deadline was computed with.
+        main.postAtTime(parkedCaptureDeadline, parked.deadlineAtMs);
+    }
+
     private void expireParkedCapture(ParkedCapture parked) {
         Log.e(
             TAG,
-            "the larger still stream was not ready within " +
+            (parked.waitsForFlash
+                    ? "the flash mode change"
+                    : parked.waitsForControls
+                        ? "the torch and the zoom of the camera that was bound again"
+                        : "the larger still stream") +
+                " was not ready within " +
                 GenerationEvidence.PREVIEW_READY_TIMEOUT_MS +
                 " ms of the capture that waits for it"
         );
@@ -2000,7 +2575,9 @@ final class CameraXPreviewSession {
             g != null ? g.width : 0,
             g != null ? g.height : 0,
             cameraKey,
-            waitedForStillStreamMs
+            waitedForStillStreamMs,
+            flash.applied().value,
+            g != null ? zoomRatioOf(g) : 1f
         );
         activeCapture = capture;
 
@@ -2010,6 +2587,7 @@ final class CameraXPreviewSession {
                 if (g == null || g.capture == null || g != current) {
                     throw new IllegalStateException("camera was released before the capture started");
                 }
+                shutterCallCount.incrementAndGet();
                 g.capture.takePicture(
                     stillExecutor,
                     new ImageCapture.OnImageCapturedCallback() {
@@ -2157,6 +2735,7 @@ final class CameraXPreviewSession {
     private void failInFlight() {
         abortCapture(ERROR_FAILED_BEFORE_CAPTURE);
         abortSample(ERROR_FAILED_BEFORE_SAMPLE);
+        abortFlash(ERROR_FAILED_BEFORE_FLASH);
     }
 
     /** @return the key that names the camera of a generation, or null when it has none. Main thread only. */
@@ -2235,7 +2814,13 @@ final class CameraXPreviewSession {
         ParkedCapture parked = parkedCapture;
         long token = endActiveCapture();
         if (parked != null) {
-            Log.w(TAG, "rejecting the capture that waited for the still stream of g" + parked.generation + ": " + reason);
+            Log.w(
+                TAG,
+                "rejecting the capture that waited for " +
+                    (parked.waitsForFlash ? "the flash mode change" : "the still stream of g" + parked.generation) +
+                    ": " +
+                    reason
+            );
             event("parked capture rejected");
             reportCaptureError(reason);
             afterCapture();
@@ -2418,6 +3003,10 @@ final class CameraXPreviewSession {
                 StillSizePolicy.StickyRequirement.describe(stillRequirement.boxes()) +
                 " waitedForStillStreamMs=" +
                 capture.waitedForStillStreamMs +
+                " flash=" +
+                capture.flashMode +
+                " zoom=" +
+                capture.zoomRatio +
                 " ms[shot=" +
                 (deliveredAt - acceptedAt) +
                 " decode=" +
@@ -3116,6 +3705,27 @@ final class CameraXPreviewSession {
         snapshot.viewPicturesOwned = viewPictures.owned();
         snapshot.mostViewPicturesOwned = viewPictures.mostOwnedAtOnce();
         snapshot.viewPicturesEver = viewPictures.everOwned();
+        snapshot.flashMode = flash.applied().value;
+        snapshot.flashUnit = flash.hasFlashUnit();
+        snapshot.flashChangePending = flash.isChangePending();
+        snapshot.zoomRemembered = zoomMemory.isSet() ? zoomMemory.ratio() : Float.NaN;
+        snapshot.zoomRequests = zoomRequestCount;
+        snapshot.focusRequests = focusRequestCount;
+        snapshot.focusUnsupported = focusUnsupportedCount;
+        snapshot.focusX = lastFocusX;
+        snapshot.focusY = lastFocusY;
+        snapshot.focusOutcome = lastFocusOutcome;
+        snapshot.opacityEnabled = config.enableOpacity;
+        snapshot.opacity = opacity;
+        snapshot.gesturesEnabled = gestures != null;
+        snapshot.touchObserverInFront = touchObserver != null && touchObserver.isInFront();
+        snapshot.containerClickable = container != null && container.isClickable();
+        snapshot.hostReleased = hostReleased;
+        snapshot.containerIndex = container != null && container.getParent() == parent ? parent.indexOfChild(container) : -1;
+        snapshot.captureWaitsForFlash = parkedCapture != null && parkedCapture.waitsForFlash;
+        snapshot.captureWaitsForControls = parkedCapture != null && parkedCapture.waitsForControls;
+        snapshot.shutterCalls = shutterCallCount.get();
+        snapshot.torchLight = flash.light().name();
         Bound g = current;
         if (g == null) {
             return snapshot;
@@ -3172,22 +3782,761 @@ final class CameraXPreviewSession {
         }
         if (g.slot != null) {
             snapshot.viewMode = g.slot.view.getImplementationMode();
+            snapshot.viewAlpha = g.slot.view.getAlpha();
+        }
+        snapshot.controlsRestoring = g.torchRestorePending || g.zoomRestorePending;
+        if (g.capture != null) {
+            snapshot.captureFlashMode = g.capture.getFlashMode();
+        }
+        if (g.camera != null) {
+            float[] range = zoomRangeOf(g);
+            snapshot.zoomMin = range[0];
+            snapshot.zoomMax = range[1];
+            snapshot.zoomRangeMeasured = isZoomRangeMeasured(g, range);
+            snapshot.zoomRatio = liveZoomRatioOf(g);
+            Integer torch = g.camera.getCameraInfo().getTorchState().getValue();
+            snapshot.torchState = torch != null ? torch : -1;
         }
         return snapshot;
     }
 
-    /** Notes once that options accepted by {@code start()} have no effect yet. */
-    void noteIgnoredOptions(boolean enableZoom, boolean enableOpacity) {
-        if (ignoredOptionsLogged || (!enableZoom && !enableOpacity)) {
+    // ------------------------------------------------------------------ flash and torch
+
+    /**
+     * @return the flash modes of the lens in use, as {@code getSupportedFlashModes()} reports
+     *         them: all four for a lens with a flash unit, none for one without. Main thread only.
+     */
+    List<String> supportedFlashModes() {
+        checkMainThread();
+        Bound g = current;
+        if (!closed && g != null && g.bound && !g.failed && g.camera != null) {
+            return flash.supportedModes();
+        }
+        // Between two generations, or after a failure, nothing is bound that could be asked; the
+        // lens itself still can. This is the lens a camera switch is on its way to, never the one
+        // it left.
+        boolean unit = false;
+        if (!closed && provider != null) {
+            try {
+                CameraSelector selector = front ? CameraSelector.DEFAULT_FRONT_CAMERA : CameraSelector.DEFAULT_BACK_CAMERA;
+                unit = hooks.hasFlashUnit(provider.getCameraInfo(selector).hasFlashUnit());
+            } catch (RuntimeException exception) {
+                Log.w(
+                    TAG,
+                    "the " + lensName(front) + " camera could not be asked for its flash unit: " + CaptureCoordinator.describe(exception)
+                );
+            }
+        }
+        return FlashControl.supportedModes(unit);
+    }
+
+    /**
+     * {@code setFlashMode(value)}. Settles through the listener, exactly once: before this method
+     * returns for a refusal and for a change from one still mode to another, and when the camera
+     * has answered for a change to or from the torch. Main thread only.
+     */
+    void setFlashMode(String value) {
+        checkMainThread();
+        final Bound g = current;
+        boolean cameraBound = !closed && hostResumed && g != null && g.bound && !g.failed && g.camera != null;
+        boolean previewReady = cameraBound && isPreviewReady();
+        FlashControl.Decision decision = flash.request(value, cameraBound, previewReady, isCaptureBusy());
+        switch (decision.step) {
+            case REJECT:
+                Log.w(TAG, "setFlashMode(" + value + ") refused: " + decision.message);
+                listener.onFlashModeError(decision.message);
+                return;
+            case DONE:
+                applyStillFlashMode(g);
+                logFlash(g, "set");
+                listener.onFlashModeSet();
+                return;
+            case AWAIT_RESTORE:
+                // The torch is the mode, and this generation's camera has been asked to light it
+                // again but has not answered. The call is answered with that restoration - lit, or
+                // not - and by nothing sooner: the restoration is bounded, and whatever ends the
+                // generation before it ends the call as well.
+                flashGeneration = g;
+                flashLightsTorch = false;
+                event("torch call waits for the torch to be restored on g" + g.id.generation);
+                return;
+            default:
+                break;
+        }
+        if (decision.abandonsRestore) {
+            // Another mode was asked for while the torch was being lit again: the restoration is
+            // over, unanswered, and the request below puts out whatever it has lit.
+            g.torchRestorePending = false;
+            g.torchRestoreToken = 0L;
+            if (!g.zoomRestorePending) {
+                cancelControlsRestoreDeadline(g);
+            }
+            event("torch restore abandoned on g" + g.id.generation + " for mode " + decision.mode.value);
+        }
+        final long token = decision.token;
+        final boolean on = decision.step == FlashControl.Step.TORCH_ON;
+        flashGeneration = g;
+        flashLightsTorch = on;
+        event("torch " + (on ? "on" : "off") + " requested on g" + g.id.generation + " for mode " + decision.mode.value);
+        scheduleFlashDeadline(token);
+        final ListenableFuture<Void> answer;
+        try {
+            answer = hooks.enableTorch(g.camera.getCameraControl(), on);
+        } catch (RuntimeException exception) {
+            onTorchAnswer(token, CaptureCoordinator.describe(exception));
             return;
         }
-        ignoredOptionsLogged = true;
-        Log.w(
+        answer.addListener(() -> onTorchAnswer(token, failureOf(answer)), mainExecutor);
+    }
+
+    /**
+     * The camera answered a torch request, or the wait for its answer ran out. Only the answer to
+     * the request in flight settles anything: one that comes after a pause, a stop, a camera
+     * switch, a rebind or the deadline finds its token gone and is dropped.
+     */
+    private void onTorchAnswer(long token, String failure) {
+        FlashControl.Settlement settlement = flash.onTorchAnswer(token, failure);
+        if (settlement.answer == FlashControl.Answer.IGNORED) {
+            Log.d(TAG, "torch answer " + token + " dropped: its request is no longer the one in flight");
+            return;
+        }
+        cancelFlashDeadline();
+        Bound asked = flashGeneration;
+        boolean lit = flashLightsTorch;
+        flashGeneration = null;
+        if (settlement.answer == FlashControl.Answer.REJECT) {
+            Log.e(TAG, "flash mode unchanged (" + flash.applied().value + "): " + settlement.message);
+            if (lit) {
+                // Nothing may stay lit behind a call that was told it failed.
+                releaseTorch(asked);
+            }
+            listener.onFlashModeError(settlement.message);
+        } else {
+            applyStillFlashMode(current);
+            logFlash(current, "set");
+            listener.onFlashModeSet();
+        }
+        continueCaptureAfterFlash();
+    }
+
+    /**
+     * Ends the flash mode change in flight, if there is one, because the generation it was asked
+     * of is going away.
+     *
+     * @param message what its call is told, or null when the caller has told it already
+     */
+    private void abortFlash(String message) {
+        if (!flash.interrupt()) {
+            return;
+        }
+        cancelFlashDeadline();
+        Bound asked = flashGeneration;
+        boolean lit = flashLightsTorch;
+        flashGeneration = null;
+        Log.w(TAG, "flash mode change interrupted" + (message != null ? ": " + message : ""));
+        event("flash mode change interrupted");
+        if (lit) {
+            releaseTorch(asked);
+        }
+        if (message != null) {
+            listener.onFlashModeError(message);
+        }
+        ParkedCapture parked = parkedCapture;
+        if (parked != null && parked.waitsForFlash) {
+            // Every caller ends the captures before it comes here; this is for one that would not.
+            abortCapture(ERROR_FAILED_BEFORE_CAPTURE);
+        }
+    }
+
+    private void scheduleFlashDeadline(final long token) {
+        cancelFlashDeadline();
+        final long timeoutMs = hooks.flashChangeTimeoutMs();
+        flashDeadlineWakeUp = () -> {
+            flashDeadlineWakeUp = null;
+            onTorchAnswer(token, "the camera did not confirm the change within " + timeoutMs + "ms");
+        };
+        main.postAtTime(flashDeadlineWakeUp, clock.nowMs() + timeoutMs);
+    }
+
+    private void cancelFlashDeadline() {
+        if (flashDeadlineWakeUp != null) {
+            main.removeCallbacks(flashDeadlineWakeUp);
+            flashDeadlineWakeUp = null;
+        }
+    }
+
+    /**
+     * A session that stops, or whose host goes to the background, does not leave the light to the
+     * camera's own shutdown. The mode stays what it is: a resume lights the torch again.
+     */
+    private void releaseTorchForTeardown(Bound g) {
+        // Lit, being lit again, or asked for by a request nobody knows the outcome of.
+        if (g != null && g.camera != null && flash.mayBeLit()) {
+            releaseTorch(g);
+        }
+    }
+
+    /** Asks for the torch to be off without anybody waiting for the answer. */
+    private void releaseTorch(Bound g) {
+        if (g == null || g != current || g.camera == null || flash.isChangePending()) {
+            // A request that is waited for must not be replaced by one that is not: the camera
+            // answers the one it drops with a failure.
+            return;
+        }
+        try {
+            hooks.enableTorch(g.camera.getCameraControl(), false);
+            event("torch released on g" + g.id.generation);
+        } catch (RuntimeException exception) {
+            Log.w(TAG, "the torch could not be released: " + CaptureCoordinator.describe(exception));
+        }
+    }
+
+    /** The still use case of a generation is given the mode in force; the torch is not its business. */
+    private void applyStillFlashMode(Bound g) {
+        if (g == null || g.capture == null) {
+            return;
+        }
+        g.capture.setFlashMode(stillFlashModeOf(flash.applied()));
+    }
+
+    static int stillFlashModeOf(FlashControl.Mode mode) {
+        switch (mode) {
+            case AUTO:
+                return ImageCapture.FLASH_MODE_AUTO;
+            case ON:
+                return ImageCapture.FLASH_MODE_ON;
+            default:
+                // With the torch lit the still is taken in its light, not with a flash on top.
+                return ImageCapture.FLASH_MODE_OFF;
+        }
+    }
+
+    private void logFlash(Bound g, String occasion) {
+        Log.i(
             TAG,
-            "start options without effect in this build (migration stage 3a):" +
-                (enableZoom ? " enableZoom" : "") +
-                (enableOpacity ? " enableOpacity" : "")
+            "flash " +
+                occasion +
+                (g != null ? " g" + g.id.generation : "") +
+                " mode=" +
+                flash.applied().value +
+                " flashUnit=" +
+                flash.hasFlashUnit() +
+                " lens=" +
+                lensName(front)
         );
+    }
+
+    /** @return null when the future succeeded, otherwise why it did not. Never blocks: the future is done. */
+    private static String failureOf(ListenableFuture<?> future) {
+        try {
+            future.get();
+            return null;
+        } catch (ExecutionException exception) {
+            return CaptureCoordinator.describe(exception.getCause() != null ? exception.getCause() : exception);
+        } catch (CancellationException exception) {
+            return "the request was cancelled";
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            return "the request was interrupted";
+        } catch (RuntimeException exception) {
+            return CaptureCoordinator.describe(exception);
+        }
+    }
+
+    // ------------------------------------------------------------------ controls of a new generation
+
+    /**
+     * Brings a generation that was just bound to where the session is: the flash mode, the torch
+     * and the zoom of the generation before it when the lens is the same, the defaults of the lens
+     * when it is another one. A capture that waits for this generation is not resumed before the
+     * camera has answered for the torch and the zoom.
+     */
+    private void applyControls(final Bound g) {
+        boolean unit = false;
+        try {
+            unit = hooks.hasFlashUnit(g.camera.getCameraInfo().hasFlashUnit());
+        } catch (RuntimeException exception) {
+            Log.w(
+                TAG,
+                "the camera of g" + g.id.generation + " did not say whether it has a flash unit: " + CaptureCoordinator.describe(exception)
+            );
+        }
+        FlashControl.Binding binding = flash.onBound(unit);
+        applyStillFlashMode(g);
+        if (binding.torchLost) {
+            // The same lens, bound again, and the torch that was confirmed on the camera before
+            // it cannot be lit: this camera says it has no flash unit, or would not say. Nothing
+            // is asked and nothing is waited for, so no answer will ever say so - a capture that
+            // waits for this generation is told here that the light it was asked for in is gone.
+            Log.w(
+                TAG,
+                "the torch cannot be lit again on g" +
+                    g.id.generation +
+                    ": its camera has no flash unit to light it with, or could not be asked; the flash mode is off"
+            );
+            event("torch not restored on g" + g.id.generation);
+            onRestorationLost(g, false);
+        }
+        if (binding.restoreToken != 0L) {
+            final long token = binding.restoreToken;
+            g.torchRestorePending = true;
+            g.torchRestoreToken = token;
+            event("torch restore requested on g" + g.id.generation);
+            ListenableFuture<Void> answer = null;
+            String refused = null;
+            try {
+                answer = hooks.enableTorch(g.camera.getCameraControl(), true);
+            } catch (RuntimeException exception) {
+                refused = CaptureCoordinator.describe(exception);
+            }
+            if (answer == null) {
+                onTorchRestoreAnswer(g, token, refused != null ? refused : "no answer");
+            } else {
+                final ListenableFuture<Void> future = answer;
+                future.addListener(() -> onTorchRestoreAnswer(g, token, failureOf(future)), mainExecutor);
+            }
+        }
+        if (zoomMemory.isSet()) {
+            float[] range = zoomRangeOf(g);
+            float ratio = zoomMemory.restoreWithin(range[0], range[1]);
+            if (ZoomPolicy.differs(liveZoomRatioOf(g), ratio)) {
+                g.zoomRestorePending = true;
+                requestZoom(g, ratio, "restore");
+            } else {
+                zoomMemory.set(ratio);
+            }
+        }
+        logFlash(g, "bound");
+    }
+
+    /**
+     * The camera answered the request to light the torch again, or the time it was given ran out.
+     * Only the answer to the restoration that is under way on the current generation does
+     * anything: one that comes after a pause, a stop, a rebind, a camera switch, another flash
+     * mode or the deadline finds its token gone and is dropped.
+     */
+    private void onTorchRestoreAnswer(Bound g, long token, String failure) {
+        if (closed || g != current || token == 0L || g.torchRestoreToken != token) {
+            return;
+        }
+        FlashControl.Restoration restoration = flash.onRestoreAnswer(token, failure);
+        if (!restoration.current) {
+            return;
+        }
+        g.torchRestorePending = false;
+        g.torchRestoreToken = 0L;
+        if (!g.zoomRestorePending) {
+            cancelControlsRestoreDeadline(g);
+        }
+        if (restoration.restored) {
+            event("torch restored on g" + g.id.generation);
+        } else {
+            Log.w(TAG, "the torch could not be lit again on g" + g.id.generation + ": " + failure + "; the flash mode is off");
+            event("torch not restored on g" + g.id.generation);
+            onRestorationLost(g, false);
+            applyStillFlashMode(g);
+            // Nothing may stay lit behind a mode that says off.
+            releaseTorch(g);
+        }
+        // A torch call that waited for this restoration is answered with it, before the capture.
+        if (restoration.call != FlashControl.Answer.IGNORED) {
+            flashGeneration = null;
+            if (restoration.call == FlashControl.Answer.REJECT) {
+                Log.e(TAG, "flash mode is " + flash.applied().value + ": " + restoration.message);
+                listener.onFlashModeError(restoration.message);
+            } else {
+                logFlash(g, "set");
+                listener.onFlashModeSet();
+            }
+        }
+        continueParkedCapture();
+    }
+
+    /** Bounds the wait for the torch and the zoom of a generation that shows frames. Once per generation. */
+    private void armControlsRestoreDeadline(final Bound g) {
+        if (g == null || g.controlsRestoreDeadline != null || !(g.torchRestorePending || g.zoomRestorePending)) {
+            return;
+        }
+        final long timeoutMs = hooks.controlsRestoreTimeoutMs();
+        g.controlsRestoreDeadline = () -> {
+            g.controlsRestoreDeadline = null;
+            onControlsRestoreDeadline(g, timeoutMs);
+        };
+        main.postAtTime(g.controlsRestoreDeadline, clock.nowMs() + timeoutMs);
+    }
+
+    private void cancelControlsRestoreDeadline(Bound g) {
+        if (g.controlsRestoreDeadline != null) {
+            main.removeCallbacks(g.controlsRestoreDeadline);
+            g.controlsRestoreDeadline = null;
+        }
+    }
+
+    /**
+     * The camera has not answered for the torch or the zoom within the time it was given. Each of
+     * the two that is still open has failed; what the camera says about it later counts for
+     * nothing.
+     */
+    private void onControlsRestoreDeadline(Bound g, long timeoutMs) {
+        if (closed || g != current) {
+            return;
+        }
+        String why = "the camera did not answer within " + timeoutMs + "ms";
+        if (g.zoomRestorePending) {
+            float ratio = g.zoomRequested;
+            // The late answer carries this sequence and is dropped for it.
+            g.zoomSequence++;
+            settleZoom(g, ratio, why, true);
+        }
+        if (g.torchRestorePending) {
+            onTorchRestoreAnswer(g, g.torchRestoreToken, why);
+        }
+        continueParkedCapture();
+    }
+
+    // ------------------------------------------------------------------ zoom
+
+    /** @return what the camera of a generation says about its zoom, or null when it says nothing */
+    private ZoomState zoomStateOf(Bound g) {
+        return hooks.zoomState(g != null && g.camera != null ? g.camera.getCameraInfo().getZoomState().getValue() : null);
+    }
+
+    /** @return {min, max} of the lens of a generation; {1, 1} when it cannot say */
+    private float[] zoomRangeOf(Bound g) {
+        float min = 1f;
+        float max = 1f;
+        ZoomState state = zoomStateOf(g);
+        if (state != null) {
+            min = state.getMinZoomRatio();
+            max = state.getMaxZoomRatio();
+        }
+        float[] range = hooks.zoomRange(min, max);
+        return range != null && range.length == 2 ? range : new float[] { min, max };
+    }
+
+    /**
+     * @return whether {@code range}, which is {@link #zoomRangeOf} of the generation, is what the
+     *         lens said. A camera that gives no zoom state is worked with as a lens that does not
+     *         zoom, and that stays so; but 1..1 is then an assumption and not a measurement, and
+     *         whoever reads the session's log or its snapshot has to be able to tell the two apart
+     */
+    private boolean isZoomRangeMeasured(Bound g, float[] range) {
+        return zoomStateOf(g) != null || !ZoomPolicy.isFixed(range[0], range[1]);
+    }
+
+    private float liveZoomRatioOf(Bound g) {
+        ZoomState state = zoomStateOf(g);
+        return state != null ? state.getZoomRatio() : 1f;
+    }
+
+    /** @return the ratio the generation was last asked for, or the camera's own when it was never asked */
+    private float zoomRatioOf(Bound g) {
+        return Float.isNaN(g.zoomRequested) ? liveZoomRatioOf(g) : g.zoomRequested;
+    }
+
+    /**
+     * Asks the camera of a generation for a zoom ratio. The camera drops a request when the next
+     * one arrives, so only the answer to the last one counts.
+     */
+    private void requestZoom(final Bound g, final float ratio, String source) {
+        final long sequence = ++g.zoomSequence;
+        zoomRequestCount++;
+        g.zoomRequested = ratio;
+        zoomMemory.set(ratio);
+        Log.d(TAG, "zoom g" + g.id.generation + " " + source + " ratio=" + ratio);
+        final ListenableFuture<Void> answer;
+        try {
+            answer = hooks.setZoomRatio(g.camera.getCameraControl(), ratio);
+        } catch (RuntimeException exception) {
+            onZoomAnswer(g, sequence, ratio, CaptureCoordinator.describe(exception));
+            return;
+        }
+        answer.addListener(() -> onZoomAnswer(g, sequence, ratio, failureOf(answer)), mainExecutor);
+    }
+
+    private void onZoomAnswer(Bound g, long sequence, float ratio, String failure) {
+        if (closed || g != current || sequence != g.zoomSequence) {
+            return;
+        }
+        boolean restoring = g.zoomRestorePending;
+        settleZoom(g, ratio, failure, restoring);
+        if (restoring) {
+            continueParkedCapture();
+        }
+    }
+
+    /** What the answer to the last zoom request of a generation, or the end of the wait for it, leaves behind. */
+    private void settleZoom(Bound g, float ratio, String failure, boolean restoring) {
+        g.zoomRestorePending = false;
+        if (restoring && !g.torchRestorePending) {
+            cancelControlsRestoreDeadline(g);
+        }
+        if (failure != null) {
+            Log.w(TAG, "zoom ratio " + ratio + " was not applied on g" + g.id.generation + ": " + failure);
+            // What is remembered has to be what is in force.
+            g.zoomRequested = Float.NaN;
+            zoomMemory.set(liveZoomRatioOf(g));
+            if (restoring) {
+                event("zoom not restored on g" + g.id.generation);
+                onRestorationLost(g, true);
+            }
+        } else if (restoring) {
+            event("zoom restored on g" + g.id.generation);
+            Log.i(TAG, "zoom restored on g" + g.id.generation + ": ratio=" + ratio);
+        }
+    }
+
+    // ------------------------------------------------------------------ pinch and tap
+
+    private void onWindowTouch(MotionEvent event) {
+        GestureClassifier classifier = gestures;
+        if (closed || classifier == null) {
+            return;
+        }
+        switch (event.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                classifier.down(event.getEventTime(), event.getX(), event.getY(), isInsidePreview(event.getX(), event.getY()));
+                break;
+            case MotionEvent.ACTION_POINTER_DOWN:
+                classifier.pointerDown(event.getPointerCount(), spanOf(event), firstTwoFingersInsidePreview(event));
+                break;
+            case MotionEvent.ACTION_MOVE:
+                classifier.move(event.getPointerCount(), event.getX(), event.getY(), spanOf(event));
+                break;
+            case MotionEvent.ACTION_POINTER_UP:
+                classifier.pointerUp(event.getPointerCount() - 1);
+                break;
+            case MotionEvent.ACTION_UP:
+                classifier.up(event.getEventTime(), event.getX(), event.getY());
+                break;
+            case MotionEvent.ACTION_CANCEL:
+                classifier.cancel();
+                break;
+            default:
+                break;
+        }
+    }
+
+    /** The distance between the first two fingers, in pixels. */
+    private static float spanOf(MotionEvent event) {
+        if (event.getPointerCount() < 2) {
+            return 0f;
+        }
+        return (float) Math.hypot(event.getX(1) - event.getX(0), event.getY(1) - event.getY(0));
+    }
+
+    /**
+     * A pinch is the preview's only when both of its fingers are on the preview: a second finger on
+     * the page's footer, or beside a preview that does not fill the window, is a touch on the page.
+     */
+    private boolean firstTwoFingersInsidePreview(MotionEvent event) {
+        return (
+            event.getPointerCount() >= 2 && isInsidePreview(event.getX(0), event.getY(0)) && isInsidePreview(event.getX(1), event.getY(1))
+        );
+    }
+
+    /** @param windowX a point in the coordinates of the window, as the window's callback sees a touch */
+    private boolean isInsidePreview(float windowX, float windowY) {
+        if (container == null || !container.isShown() || container.getWidth() < 1 || container.getHeight() < 1) {
+            return false;
+        }
+        container.getLocationInWindow(windowLocation);
+        float x = windowX - windowLocation[0];
+        float y = windowY - windowLocation[1];
+        return x >= 0f && y >= 0f && x < container.getWidth() && y < container.getHeight();
+    }
+
+    /**
+     * @return the generation a gesture may act on, or null: gestures are for a preview that shows
+     *         frames, and between the shutter and the picture nothing moves what was framed
+     */
+    private Bound gestureTarget() {
+        Bound g = current;
+        if (closed || !config.enableZoom || !hostResumed || g == null || !g.bound || g.failed || g.camera == null || g.slot == null) {
+            return null;
+        }
+        return isPreviewReady() && !isCaptureBusy() ? g : null;
+    }
+
+    private void beginPinch() {
+        Bound g = gestureTarget();
+        pinchGeneration = g;
+        pinchRequests = 0;
+        if (g != null) {
+            pinchStartRatio = zoomRatioOf(g);
+        }
+    }
+
+    private void pinchTo(float spanAtStart, float span) {
+        Bound g = gestureTarget();
+        if (g == null || g != pinchGeneration) {
+            // The pinch began on a generation that is gone, or a capture is on its way.
+            return;
+        }
+        float[] range = zoomRangeOf(g);
+        if (ZoomPolicy.isFixed(range[0], range[1])) {
+            return;
+        }
+        float next = ZoomPolicy.pinch(pinchStartRatio, spanAtStart, span, range[0], range[1]);
+        if (Float.isNaN(next)) {
+            // A move that says nothing - the fingers too close together to take a ratio from -
+            // leaves the zoom where the last move put it.
+            return;
+        }
+        if (!ZoomPolicy.differs(zoomRatioOf(g), next)) {
+            return;
+        }
+        pinchRequests++;
+        requestZoom(g, next, "pinch");
+    }
+
+    private void endPinch() {
+        Bound g = pinchGeneration;
+        pinchGeneration = null;
+        if (g == null || g != current) {
+            return;
+        }
+        float[] range = zoomRangeOf(g);
+        // Read by the example app's checks, which leave a zoom check out for a lens that reports a
+        // fixed range. A camera that reported nothing has not reported a fixed range: the line
+        // says "unknown", and does not say 1.0..1.0.
+        boolean measured = isZoomRangeMeasured(g, range);
+        String line =
+            "pinch ended on g" +
+            g.id.generation +
+            ": zoom ratio=" +
+            zoomRatioOf(g) +
+            " range=" +
+            (measured ? range[0] + ".." + range[1] : "unknown") +
+            " requests=" +
+            pinchRequests +
+            (!measured
+                ? " (the camera reported no zoom state)"
+                : ZoomPolicy.isFixed(range[0], range[1])
+                    ? " (this lens does not zoom)"
+                    : "");
+        Log.i(TAG, line);
+        hooks.onEvent(line);
+    }
+
+    /** A single tap that began and ended inside the preview: focus and exposure for that point. */
+    private void focusAt(float windowX, float windowY) {
+        final Bound g = gestureTarget();
+        if (g == null) {
+            Log.d(TAG, "tap ignored: the preview shows no frames yet, or a capture is on its way");
+            return;
+        }
+        PreviewView view = g.slot.view;
+        view.getLocationInWindow(windowLocation);
+        // The view's own coordinates, in pixels: what its metering point factory takes. The
+        // factory knows the crop, the rotation and the mirror of the front camera; nothing is
+        // converted here a second time.
+        float x = windowX - windowLocation[0];
+        float y = windowY - windowLocation[1];
+        int width = view.getWidth();
+        int height = view.getHeight();
+        if (x < 0f || y < 0f || x >= width || y >= height) {
+            return;
+        }
+        focusRequestCount++;
+        lastFocusX = x;
+        lastFocusY = y;
+        String where = "g" + g.id.generation + " at view " + Math.round(x) + "," + Math.round(y) + " of " + width + "x" + height;
+        MeteringPoint point = view.getMeteringPointFactory().createPoint(x, y);
+        FocusMeteringAction action = new FocusMeteringAction.Builder(
+            point,
+            FocusMeteringAction.FLAG_AF | FocusMeteringAction.FLAG_AE
+        ).build();
+        boolean supported = false;
+        try {
+            supported = hooks.isFocusMeteringSupported(g.camera.getCameraInfo(), action);
+        } catch (RuntimeException exception) {
+            Log.w(TAG, "focus " + where + ": the camera could not be asked: " + CaptureCoordinator.describe(exception));
+        }
+        if (!supported) {
+            focusUnsupportedCount++;
+            lastFocusOutcome = "unsupported";
+            Log.i(TAG, "focus " + where + " not requested: this camera has no focus or metering for that point");
+            return;
+        }
+        final long sequence = ++g.focusSequence;
+        lastFocusOutcome = "requested";
+        Log.i(TAG, "focus " + where + " requested");
+        final ListenableFuture<FocusMeteringResult> answer;
+        try {
+            answer = hooks.startFocusAndMetering(g.camera.getCameraControl(), action);
+        } catch (RuntimeException exception) {
+            onFocusAnswer(g, sequence, null, CaptureCoordinator.describe(exception));
+            return;
+        }
+        answer.addListener(
+            () -> {
+                String failure = failureOf(answer);
+                FocusMeteringResult result = null;
+                if (failure == null) {
+                    try {
+                        result = answer.get();
+                    } catch (Exception exception) {
+                        failure = CaptureCoordinator.describe(exception);
+                    }
+                }
+                onFocusAnswer(g, sequence, result, failure);
+            },
+            mainExecutor
+        );
+    }
+
+    private void onFocusAnswer(Bound g, long sequence, FocusMeteringResult result, String failure) {
+        if (closed || g != current || sequence != g.focusSequence) {
+            // A newer tap replaced this one, or its generation is gone.
+            return;
+        }
+        if (failure != null) {
+            lastFocusOutcome = "failed";
+            Log.i(TAG, "focus g" + g.id.generation + " not completed: " + failure);
+            return;
+        }
+        boolean focused = result != null && result.isFocusSuccessful();
+        lastFocusOutcome = focused ? "focused" : "not focused";
+        Log.i(TAG, "focus g" + g.id.generation + " completed: focused=" + focused);
+    }
+
+    /** Whatever a gesture was doing belongs to the generation that is going away. */
+    private void cancelGestures() {
+        if (gestures != null) {
+            gestures.cancel();
+        }
+        pinchGeneration = null;
+    }
+
+    // ------------------------------------------------------------------ opacity
+
+    /**
+     * {@code setOpacity}. The alpha is the preview view's own and nothing else's: not the
+     * container's, not the WebView's, and not that of any picture taken from the camera.
+     *
+     * @param alpha 0 to 1
+     * @return false when the session was started without {@code enableOpacity}; nothing changed then
+     */
+    boolean setOpacity(float alpha) {
+        checkMainThread();
+        if (!config.enableOpacity) {
+            Log.d(TAG, "setOpacity(" + alpha + "): the session was started without enableOpacity; the preview is unchanged");
+            return false;
+        }
+        opacity = alpha;
+        Bound g = current;
+        Slot slot = g != null ? g.slot : null;
+        if (slot != null) {
+            slot.view.setAlpha(alpha);
+        }
+        Log.i(
+            TAG,
+            "opacity alpha=" +
+                alpha +
+                (slot != null ? " applied to g" + slot.token.generation + "." + slot.token.slot : " kept for the next preview view")
+        );
+        return true;
     }
 
     /**

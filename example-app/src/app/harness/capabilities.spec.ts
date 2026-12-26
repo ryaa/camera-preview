@@ -88,14 +88,29 @@ describe('capabilities', () => {
     expect(isExpectedUnsupported('stopRecordVideo', 'ios')).toBeFalse();
   });
 
-  it('describes Android at migration stage 3A: six methods work, five reject by design', () => {
-    const working: MethodName[] = ['start', 'stop', 'isCameraStarted', 'flip', 'capture', 'captureSample'];
-    const rejecting: MethodName[] = ['getSupportedFlashModes', 'setFlashMode', 'setOpacity', 'startRecordVideo', 'stopRecordVideo'];
+  it('describes Android at migration stage 3B: nine methods work, the two recording methods reject by design', () => {
+    const working: MethodName[] = [
+      'start',
+      'stop',
+      'isCameraStarted',
+      'flip',
+      'capture',
+      'captureSample',
+      'getSupportedFlashModes',
+      'setFlashMode',
+      'setOpacity',
+    ];
+    const rejecting: MethodName[] = ['startRecordVideo', 'stopRecordVideo'];
     expect([...working, ...rejecting].sort()).toEqual([...METHOD_NAMES].sort());
+    expect(ANDROID_NEXT_STAGE).toBe('not available in this build (migration stage 3b)');
 
     for (const method of working) {
       expect(supportFor(method, 'android').level).withContext(method).toBe('supported');
       expect(isExpectedUnsupported(method, 'android')).withContext(method).toBeFalse();
+      // A rejection of an implemented method is a failure of the run, never the build's limitation.
+      expect(supportFor(method, 'android').note ?? '')
+        .withContext(method)
+        .not.toContain(ANDROID_NEXT_STAGE);
     }
     for (const method of rejecting) {
       // A rejection of these is the build's stated limitation, not a failure of the run.
@@ -111,9 +126,29 @@ describe('capabilities', () => {
       const ownMethod = item.id.split('.')[0] as MethodName;
       expect(item.support.android.level === 'unsupported').withContext(item.id).toBe(rejecting.includes(ownMethod));
     }
-    // Accepted, without effect until the next stage.
-    expect(supportFor('start.enableOpacity', 'android').level).toBe('partial');
-    expect(supportFor('start.enableZoom', 'android').level).toBe('partial');
+    // The only entries that still name the next stage are the recording methods, their options and
+    // the start option that only recording reads.
+    const naming = COVERAGE_ITEMS.filter((item) => (item.support.android.note ?? '').includes(ANDROID_NEXT_STAGE)).map((item) => item.id);
+    expect(naming.sort()).toEqual(
+      [
+        'startRecordVideo',
+        'stopRecordVideo',
+        'startRecordVideo.position',
+        'startRecordVideo.width',
+        'startRecordVideo.height',
+        'startRecordVideo.withFlash',
+        'startRecordVideo.maxDuration',
+        'start.disableAudio',
+      ].sort(),
+    );
+    // Flash, opacity and the gestures are implemented: what they need is said where it is asked for.
+    expect(supportFor('getSupportedFlashModes', 'android').note).toContain('an empty list when it has none');
+    expect(supportFor('setFlashMode.flashMode', 'android').level).toBe('supported');
+    expect(supportFor('setOpacity', 'android').note).toContain('needs enableOpacity');
+    expect(supportFor('setOpacity.opacity', 'android').level).toBe('supported');
+    expect(supportFor('start.enableOpacity', 'android').level).toBe('supported');
+    expect(supportFor('start.enableZoom', 'android').level).toBe('supported');
+    expect(supportFor('start.enableZoom', 'android').note).toContain('inside the preview rectangle');
     // The footer option now applies without a height as well.
     expect(supportFor('start.paddingBottom', 'android').level).toBe('supported');
   });

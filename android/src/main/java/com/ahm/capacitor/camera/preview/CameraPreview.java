@@ -3,11 +3,14 @@ package com.ahm.capacitor.camera.preview;
 import static android.Manifest.permission.CAMERA;
 
 import android.annotation.SuppressLint;
+import android.app.Activity;
 import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.view.ViewGroup;
+import android.webkit.WebView;
 import androidx.lifecycle.Lifecycle;
+import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Logger;
 import com.getcapacitor.PermissionState;
@@ -17,6 +20,7 @@ import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
+import com.getcapacitor.util.WebColor;
 
 /**
  * Bridge between the JavaScript API and the camera session.
@@ -25,12 +29,13 @@ import com.getcapacitor.annotation.PermissionCallback;
  * host-level effects of {@code start()} and {@code stop()} (orientation lock, WebView transparency,
  * stacking order). Everything about the camera is in {@link CameraXPreviewSession}.
  *
- * <p><b>Migration stage 3A - intermediate, not releasable.</b> The Android backend is CameraX.
- * {@code start}, {@code stop}, {@code isCameraStarted}, {@code flip}, {@code capture} and
- * {@code captureSample} are implemented. {@code getSupportedFlashModes}, {@code setFlashMode},
- * {@code setOpacity}, {@code startRecordVideo} and {@code stopRecordVideo} keep their entry points
- * and reject with a fixed message until the rest of stage 3 adds them; the start options
- * {@code enableZoom} and {@code enableOpacity} are accepted and have no effect yet.
+ * <p><b>Migration stage 3B - intermediate, not releasable.</b> The Android backend is CameraX.
+ * {@code start}, {@code stop}, {@code isCameraStarted}, {@code flip}, {@code capture},
+ * {@code captureSample}, {@code getSupportedFlashModes}, {@code setFlashMode} and
+ * {@code setOpacity} are implemented, and so are the start options {@code enableOpacity} and
+ * {@code enableZoom} (pinch to zoom, tap to focus). {@code startRecordVideo} and
+ * {@code stopRecordVideo} keep their entry points and reject with a fixed message until stage 3C
+ * adds them.
  */
 @CapacitorPlugin(name = "CameraPreview", permissions = { @Permission(strings = { CAMERA }, alias = CameraPreview.CAMERA_PERMISSION_ALIAS) })
 public class CameraPreview extends Plugin implements CameraXPreviewSession.Listener {
@@ -39,8 +44,10 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
 
     static final String ERROR_NOT_RUNNING = "Camera is not running";
 
-    /** Suffix of the rejection of every method that the rest of migration stage 3 adds. */
-    static final String NEXT_STAGE_PLACEHOLDER = " is not available in this build (migration stage 3a)";
+    static final String ERROR_FLASH_MODE_MISSING = "flashMode required parameter is missing";
+
+    /** Suffix of the rejection of the two recording methods, which migration stage 3C adds. */
+    static final String NEXT_STAGE_PLACEHOLDER = " is not available in this build (migration stage 3b)";
 
     // Pending Capacitor calls. Each slot is claimed atomically so a second request can never
     // overwrite a pending callback id, and is emptied by whoever settles the call, so every call
@@ -49,9 +56,13 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
     private final PendingCallSlot snapshotCallbackId = new PendingCallSlot("captureSample");
     private final PendingCallSlot cameraStartCallbackId = new PendingCallSlot("start");
     private final PendingCallSlot cameraFlipCallbackId = new PendingCallSlot("flip");
+    private final PendingCallSlot flashModeCallbackId = new PendingCallSlot("setFlashMode");
 
-    // keep track of previously specified orientation to support locking orientation:
-    private int previousOrientationRequest = -1;
+    /**
+     * What an admitted start changed about the host, to be put back when its session ends. Main
+     * thread only.
+     */
+    private final HostStatePolicy hostState = new HostStatePolicy();
 
     /** The running preview, or null. Created and cleared on the main thread only. */
     private volatile CameraXPreviewSession session;
@@ -107,9 +118,32 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
             );
     }
 
+    /**
+     * Sets the alpha of the preview. Every call on a running camera is answered: the Camera1
+     * backend never answered this one at all.
+     *
+     * <p>The argument is read as it always was: a number, 1 when it is missing or not a number.
+     * It is then kept inside 0 to 1, which is where a view's alpha is defined. Without
+     * {@code enableOpacity} at {@code start()} the call resolves and changes nothing, as before.
+     */
     @PluginMethod
-    public void setOpacity(PluginCall call) {
-        rejectUntilNextStage(call, "setOpacity");
+    public void setOpacity(final PluginCall call) {
+        bridge
+            .getActivity()
+            .runOnUiThread(
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        CameraXPreviewSession activeSession = session;
+                        if (activeSession == null || !activeSession.hasCamera()) {
+                            call.reject(ERROR_NOT_RUNNING);
+                            return;
+                        }
+                        activeSession.setOpacity(HostStatePolicy.alphaFor(call.getFloat("opacity")));
+                        call.resolve();
+                    }
+                }
+            );
     }
 
     @PluginMethod
@@ -201,7 +235,6 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
             );
     }
 
-    @SuppressLint("WrongConstant")
     @PluginMethod
     public void stop(final PluginCall call) {
         bridge
@@ -210,22 +243,23 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
                 new Runnable() {
                     @Override
                     public void run() {
-                        // allow orientation changes after closing camera:
-                        getBridge().getActivity().setRequestedOrientation(previousOrientationRequest);
-
                         // Settle anything still in flight so no JavaScript promise hangs forever.
                         rejectPendingCall(cameraStartCallbackId, "camera stopped before the preview was ready");
                         rejectPendingCall(cameraFlipCallbackId, "camera stopped before the camera flip completed");
                         rejectPendingCall(captureCallbackId, "camera stopped before the capture completed");
                         rejectPendingCall(snapshotCallbackId, "camera stopped before the capture sample completed");
+                        rejectPendingCall(flashModeCallbackId, "camera stopped before the flash mode was set");
 
                         CameraXPreviewSession activeSession = session;
                         if (activeSession != null) {
                             session = null;
-                            // Unbinds the session's own use cases and removes its container. The
-                            // calls above are settled, so nothing it does can settle one again.
+                            // Unbinds the session's own use cases, puts the torch out and removes
+                            // its container. The calls above are settled, so nothing it does can
+                            // settle one again.
                             activeSession.close(false);
-                            getBridge().getWebView().setBackgroundColor(Color.WHITE);
+                            // Only a stop that ended a session has anything of the host's to put
+                            // back; one that found nothing running leaves the host alone.
+                            restoreHostAfterSession();
 
                             call.resolve();
                         } else {
@@ -236,25 +270,74 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
             );
     }
 
+    /**
+     * Resolves with the flash modes of the lens in use: {@code off}, {@code auto}, {@code on} and
+     * {@code torch} for a lens with a flash unit, an empty list for one without. The answer is for
+     * the lens in use when the call is made, so it changes with {@code flip()}.
+     */
     @PluginMethod
-    public void getSupportedFlashModes(PluginCall call) {
-        rejectUntilNextStage(call, "getSupportedFlashModes");
+    public void getSupportedFlashModes(final PluginCall call) {
+        bridge
+            .getActivity()
+            .runOnUiThread(
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        CameraXPreviewSession activeSession = session;
+                        if (activeSession == null || !activeSession.hasCamera()) {
+                            call.reject(ERROR_NOT_RUNNING);
+                            return;
+                        }
+                        JSArray modes = new JSArray();
+                        for (String mode : activeSession.supportedFlashModes()) {
+                            modes.put(mode);
+                        }
+                        JSObject result = new JSObject();
+                        result.put("result", modes);
+                        call.resolve(result);
+                    }
+                }
+            );
     }
 
+    /**
+     * Sets the flash mode. The checks are made in the order they always were: a running camera,
+     * the argument, a mode this lens knows. The call resolves when the mode is in force - for the
+     * torch that is when the camera has confirmed it - and is rejected when it is not.
+     */
     @PluginMethod
-    public void setFlashMode(PluginCall call) {
-        if (!hasCamera()) {
-            call.reject(ERROR_NOT_RUNNING);
-            return;
-        }
-
-        String flashMode = call.getString("flashMode");
-        if (flashMode == null || flashMode.isEmpty() == true) {
-            call.reject("flashMode required parameter is missing");
-            return;
-        }
-
-        call.reject("setFlashMode" + NEXT_STAGE_PLACEHOLDER);
+    public void setFlashMode(final PluginCall call) {
+        bridge
+            .getActivity()
+            .runOnUiThread(
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        CameraXPreviewSession activeSession = session;
+                        if (activeSession == null || !activeSession.hasCamera()) {
+                            call.reject(ERROR_NOT_RUNNING);
+                            return;
+                        }
+                        String flashMode = call.getString("flashMode");
+                        if (flashMode == null || flashMode.isEmpty()) {
+                            call.reject(ERROR_FLASH_MODE_MISSING);
+                            return;
+                        }
+                        if (FlashControl.Mode.parse(flashMode) == null) {
+                            // A mode nobody knows is told so whatever else is going on.
+                            call.reject(FlashControl.ERROR_NOT_RECOGNISED_PREFIX + flashMode);
+                            return;
+                        }
+                        if (!flashModeCallbackId.claim(call.getCallbackId())) {
+                            call.reject(FlashControl.ERROR_CHANGE_IN_PROGRESS);
+                            return;
+                        }
+                        bridge.saveCall(call);
+                        // Answers through onFlashModeSet or onFlashModeError, possibly before it returns.
+                        activeSession.setFlashMode(flashMode);
+                    }
+                }
+            );
     }
 
     @PluginMethod
@@ -303,7 +386,6 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
         final Boolean enableZoom = call.getBoolean("enableZoom", false);
         final Boolean disableExifHeaderStripping = call.getBoolean("disableExifHeaderStripping", true);
         final Boolean lockOrientation = call.getBoolean("lockAndroidOrientation", false);
-        previousOrientationRequest = getBridge().getActivity().getRequestedOrientation();
 
         // The session is created on the UI thread together with its container view, so a second
         // start() can never replace the session of a start it is about to reject.
@@ -322,60 +404,148 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
                             return;
                         }
 
-                        // lock orientation if specified in options:
-                        if (lockOrientation) {
-                            getBridge().getActivity().setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LOCKED);
-                        }
-
-                        // x, y, width, height and paddingBottom are density-independent pixels; an
-                        // omitted or zero width or height follows the WebView's parent.
-                        PreviewGeometry.Request rectangle = new PreviewGeometry.Request(x, y, width, height, paddingBottom);
-                        CameraXPreviewSession.Config config = new CameraXPreviewSession.Config(
-                            frontCamera,
-                            rectangle,
-                            storeToFile,
-                            disableExifHeaderStripping
-                        );
-                        ViewGroup parent = (ViewGroup) getBridge().getWebView().getParent();
-                        CameraXPreviewSession newSession = new CameraXPreviewSession(
-                            getBridge().getActivity(),
-                            parent,
-                            config,
-                            CameraPreview.this,
-                            null
-                        );
-                        newSession.noteIgnoredOptions(enableZoom, enableOpacity);
-
-                        // NOTE: we don't invoke call.resolve here because it must be invoked in onCameraStarted,
-                        // which fires only once the preview has shown its first frame. Resolving earlier reported
-                        // a preview that was not usable yet (issue #424). The call is saved before the session
-                        // starts, because a start can fail synchronously and must be able to reject it.
-                        bridge.saveCall(call);
-                        cameraStartCallbackId.claim(call.getCallbackId());
-                        session = newSession;
-
-                        getBridge().getWebView().setBackgroundColor(Color.TRANSPARENT);
+                        // The start is admitted. Only now is anything about the host remembered
+                        // or changed: a start that was turned away above has touched nothing, so
+                        // the orientation and the background it would have "saved" - those of the
+                        // preview that is running - cannot become what a later stop puts back.
+                        //
+                        // Everything from here to the session's own start is one step that either
+                        // leaves a session attached or leaves the host as it was: whatever throws
+                        // on the way - the lock itself, which some activities may not ask for, the
+                        // session's construction, its start - is caught below, and what had been
+                        // changed by then is put back.
+                        CameraXPreviewSession newSession = null;
+                        boolean callSaved = false;
                         try {
-                            // Adds the container of the preview rectangle to the WebView's parent,
-                            // on top of the WebView.
+                            final Activity activity = getBridge().getActivity();
+                            final WebView webView = getBridge().getWebView();
+                            if (
+                                hostState.onStartAdmitted(
+                                    activity.getRequestedOrientation(),
+                                    lockOrientation,
+                                    ActivityInfo.SCREEN_ORIENTATION_LOCKED
+                                )
+                            ) {
+                                activity.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LOCKED);
+                            }
+
+                            // x, y, width, height and paddingBottom are density-independent pixels; an
+                            // omitted or zero width or height follows the WebView's parent.
+                            PreviewGeometry.Request rectangle = new PreviewGeometry.Request(x, y, width, height, paddingBottom);
+                            CameraXPreviewSession.Config config = new CameraXPreviewSession.Config(
+                                frontCamera,
+                                rectangle,
+                                storeToFile,
+                                disableExifHeaderStripping,
+                                toBack,
+                                enableOpacity,
+                                enableZoom
+                            );
+                            ViewGroup parent = (ViewGroup) webView.getParent();
+                            newSession = new CameraXPreviewSession(activity, parent, webView, config, CameraPreview.this, null);
+
+                            // NOTE: we don't invoke call.resolve here because it must be invoked in onCameraStarted,
+                            // which fires only once the preview has shown its first frame. Resolving earlier reported
+                            // a preview that was not usable yet (issue #424). The call is saved before the session
+                            // starts, because a start can fail synchronously and must be able to reject it.
+                            bridge.saveCall(call);
+                            cameraStartCallbackId.claim(call.getCallbackId());
+                            callSaved = true;
+                            session = newSession;
+
+                            webView.setBackgroundColor(Color.TRANSPARENT);
+                            hostState.onBackgroundCleared();
+                            // Adds the container of the preview rectangle to the WebView's parent:
+                            // on top of the WebView, or with toBack right under it. No other view
+                            // of the host changes its place.
                             newSession.start(isHostResumed());
                         } catch (Exception e) {
                             Logger.error(getLogTag(), "camera preview start failed", e);
                             session = null;
-                            newSession.close(false);
-                            getBridge().getWebView().setBackgroundColor(Color.WHITE);
-                            rejectPendingCall(
-                                cameraStartCallbackId,
-                                CameraXPreviewSession.ERROR_START_PREFIX + CaptureCoordinator.describe(e)
-                            );
-                            return;
-                        }
-                        if (toBack == true) {
-                            getBridge().getWebView().getParent().bringChildToFront(getBridge().getWebView());
+                            if (newSession != null) {
+                                try {
+                                    newSession.close(false);
+                                } catch (RuntimeException closeFailure) {
+                                    Logger.error(getLogTag(), "the session of the failed start could not be closed", closeFailure);
+                                }
+                            }
+                            restoreHostAfterSession();
+                            String message = CameraXPreviewSession.ERROR_START_PREFIX + CaptureCoordinator.describe(e);
+                            if (cameraStartCallbackId.isPending()) {
+                                rejectPendingCall(cameraStartCallbackId, message);
+                            } else if (!callSaved) {
+                                // It failed before the call was saved.
+                                call.reject(message);
+                            }
+                            // Otherwise the session has answered the call itself before it
+                            // threw, and a call is answered once.
                         }
                     }
                 }
             );
+    }
+
+    /**
+     * Puts back what the admitted start changed about the host, once, when its session has ended:
+     * the orientation the activity asked for before a lock, unless the host has asked for another
+     * one since, and the background of the WebView - the colour Capacitor is configured with, or
+     * white when there is none. After a session whose preview failed there is nothing left to put
+     * back: the host was given both when the failure was reported ({@link #onPreviewFailed}), and
+     * what it has made of them since is its own.
+     */
+    private void restoreHostAfterSession() {
+        applyToHost(hostState.onSessionEnded(getBridge().getActivity().getRequestedOrientation()));
+    }
+
+    @SuppressLint("WrongConstant")
+    private void applyToHost(HostStatePolicy.Change change) {
+        if (change.orientation != HostStatePolicy.LEAVE_AS_IT_IS) {
+            getBridge().getActivity().setRequestedOrientation(change.orientation);
+        }
+        switch (change.background) {
+            case RESTORE:
+                getBridge()
+                    .getWebView()
+                    .setBackgroundColor(
+                        HostStatePolicy.backgroundAfterPreview(getBridge().getConfig().getBackgroundColor(), WebColor::parseColor)
+                    );
+                break;
+            case TRANSPARENT:
+                getBridge().getWebView().setBackgroundColor(Color.TRANSPARENT);
+                break;
+            default:
+                break;
+        }
+    }
+
+    /**
+     * The preview of the attached session failed: a start that showed no frame in time, found no
+     * camera or could not bind one, or a camera that failed critically - before or after the
+     * preview was ready. The session stays attached, so a second start is still rejected and a
+     * stop still resolves, but the host does not wait for that stop to get its orientation and
+     * its background back. Reached on the UI thread, before the waiting call is rejected.
+     */
+    @Override
+    public void onPreviewFailed(CameraXPreviewSession failed) {
+        if (failed != session) {
+            Logger.debug(getLogTag(), "a session that is no longer attached reported a failed preview; ignoring");
+            return;
+        }
+        HostStatePolicy.Change change = hostState.onPreviewFailed(getBridge().getActivity().getRequestedOrientation());
+        Logger.info(getLogTag(), "camera preview failed; host state: " + change);
+        applyToHost(change);
+    }
+
+    /** The session that had failed shows frames again: it gets back what a preview needs. */
+    @Override
+    public void onPreviewRecovered(CameraXPreviewSession recovered) {
+        if (recovered != session) {
+            Logger.debug(getLogTag(), "a session that is no longer attached reported a recovered preview; ignoring");
+            return;
+        }
+        HostStatePolicy.Change change = hostState.onPreviewRecovered(getBridge().getActivity().getRequestedOrientation());
+        Logger.info(getLogTag(), "camera preview recovered; host state: " + change);
+        applyToHost(change);
     }
 
     private boolean isHostResumed() {
@@ -418,6 +588,9 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
             // used, and releases the camera.
             activeSession.close(true);
         }
+        // The activity and its WebView are going away with whatever was asked of them; there is
+        // nothing to put back, and nothing may be remembered for an activity that comes after.
+        hostState.onHostDestroyed();
         super.handleOnDestroy();
     }
 
@@ -443,6 +616,22 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
     @Override
     public void onSampleTakenError(String message) {
         rejectPendingCall(snapshotCallbackId, message);
+    }
+
+    @Override
+    public void onFlashModeSet() {
+        PluginCall pluginCall = consumePendingCall(flashModeCallbackId);
+        if (pluginCall == null) {
+            Logger.debug(getLogTag(), "flash mode set with no pending setFlashMode call");
+            return;
+        }
+        pluginCall.resolve();
+        bridge.releaseCall(pluginCall);
+    }
+
+    @Override
+    public void onFlashModeError(String message) {
+        rejectPendingCall(flashModeCallbackId, message);
     }
 
     @Override
@@ -492,7 +681,7 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
     }
 
     /**
-     * Rejects a method that the rest of migration stage 3 adds. Without a running camera it rejects as
+     * Rejects a method that migration stage 3C adds. Without a running camera it rejects as
      * it always has; with one, the message names the method and the stage, so a caller can tell a
      * missing feature of this build from a failure.
      */
