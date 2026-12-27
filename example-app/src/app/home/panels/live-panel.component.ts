@@ -30,6 +30,31 @@ export class LivePanelComponent {
   /** Modes the camera reported; before a query, every declared mode is offered. */
   protected readonly flashChoices = computed(() => this.harness.flashModes() ?? ALL_FLASH_MODES);
 
+  /** Android: whether a recording started now has audio, which the running preview decided at start(). */
+  protected readonly audioText = computed(() => {
+    const options = this.harness.sessionOptions();
+    if (options === null) {
+      return 'Audio follows the preview: it is recorded unless the preview was started with disableAudio true (Configure → Behaviour).';
+    }
+    return options.disableAudio === true
+      ? 'This preview was started with disableAudio true: its recordings have no audio track and the microphone is not asked for.'
+      : 'This preview records audio: the plugin asks for the microphone itself, at the first recording that needs it. Restart the preview with disableAudio true to record without audio.';
+  });
+
+  /** What to do about a recording that ended without Stop recording; `null` when none is known. */
+  protected readonly uncollectedText = computed(() => {
+    switch (this.harness.uncollectedRecording()) {
+      case 'max-duration':
+        return 'maxDuration has elapsed, so this recording may have ended by itself. Whether it did, and with a file or an error, is known only when Stop recording collects it.';
+      case 'preview-stopped':
+        return 'The preview was stopped during a recording. What it left, a file or an error, may be waiting: Stop recording collects it, with or without a preview.';
+      case 'app-paused':
+        return 'The app was paused during a recording, which ended it. What it left, a file or an error, may be waiting: Stop recording collects it.';
+      default:
+        return null;
+    }
+  });
+
   protected setCaptureField(key: keyof CaptureForm, field: NumberField): void {
     const form = { ...this.ui.captureForm() };
     form[key] = field;

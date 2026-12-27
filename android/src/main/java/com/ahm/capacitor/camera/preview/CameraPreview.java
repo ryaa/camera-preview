@@ -1,14 +1,22 @@
 package com.ahm.capacitor.camera.preview;
 
 import static android.Manifest.permission.CAMERA;
+import static android.Manifest.permission.RECORD_AUDIO;
 
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
 import android.view.ViewGroup;
 import android.webkit.WebView;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
+import androidx.core.content.ContextCompat;
 import androidx.lifecycle.Lifecycle;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
@@ -20,6 +28,7 @@ import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
+import com.getcapacitor.util.PermissionHelper;
 import com.getcapacitor.util.WebColor;
 
 /**
@@ -29,13 +38,19 @@ import com.getcapacitor.util.WebColor;
  * host-level effects of {@code start()} and {@code stop()} (orientation lock, WebView transparency,
  * stacking order). Everything about the camera is in {@link CameraXPreviewSession}.
  *
- * <p><b>Migration stage 3B - intermediate, not releasable.</b> The Android backend is CameraX.
+ * <p><b>Migration stage 3C.</b> The Android backend is CameraX, for every method of the API:
  * {@code start}, {@code stop}, {@code isCameraStarted}, {@code flip}, {@code capture},
- * {@code captureSample}, {@code getSupportedFlashModes}, {@code setFlashMode} and
- * {@code setOpacity} are implemented, and so are the start options {@code enableOpacity} and
- * {@code enableZoom} (pinch to zoom, tap to focus). {@code startRecordVideo} and
- * {@code stopRecordVideo} keep their entry points and reject with a fixed message until stage 3C
- * adds them.
+ * {@code captureSample}, {@code getSupportedFlashModes}, {@code setFlashMode}, {@code setOpacity},
+ * {@code startRecordVideo} and {@code stopRecordVideo}, with the start options
+ * {@code enableOpacity}, {@code enableZoom} (pinch to zoom, tap to focus) and {@code disableAudio}.
+ *
+ * <p><b>Recording.</b> The states of a recording, its two calls and what it leaves are owned by
+ * the {@link RecordingController} of this plugin, not by a preview: a recording is finished, and
+ * its file handed out by the next {@code stopRecordVideo()}, whatever has become of the preview
+ * that it was started on. The microphone is asked for when a recording with audio starts and at no
+ * other time, and only {@code RECORD_AUDIO}: it is not one of the plugin's permission aliases, so
+ * neither {@code checkPermissions()} nor {@code requestPermissions()} knows about it, and an app
+ * that never records with audio need not declare it.
  */
 @CapacitorPlugin(name = "CameraPreview", permissions = { @Permission(strings = { CAMERA }, alias = CameraPreview.CAMERA_PERMISSION_ALIAS) })
 public class CameraPreview extends Plugin implements CameraXPreviewSession.Listener {
@@ -45,9 +60,6 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
     static final String ERROR_NOT_RUNNING = "Camera is not running";
 
     static final String ERROR_FLASH_MODE_MISSING = "flashMode required parameter is missing";
-
-    /** Suffix of the rejection of the two recording methods, which migration stage 3C adds. */
-    static final String NEXT_STAGE_PLACEHOLDER = " is not available in this build (migration stage 3b)";
 
     // Pending Capacitor calls. Each slot is claimed atomically so a second request can never
     // overwrite a pending callback id, and is emptied by whoever settles the call, so every call
@@ -66,6 +78,39 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
 
     /** The running preview, or null. Created and cleared on the main thread only. */
     private volatile CameraXPreviewSession session;
+
+    /** The recordings of this plugin instance. Main thread only; set by {@link #load()}. */
+    private RecordingController recording;
+
+    /** Passes what a session and its recorder report on to {@link #recording}. */
+    private CameraXPreviewSession.RecordingListener recordingEvents;
+
+    /** Asks for the microphone, or null when the host could not register it. */
+    private ActivityResultLauncher<String> microphoneRequest;
+
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+
+    @Override
+    public void load() {
+        super.load();
+        recording = new RecordingController(new RecordingHost(), new VideoFileStore(getContext().getCacheDir()));
+        recordingEvents = new RecordingEvents(recording);
+        try {
+            // Registered here, while the activity is being created: a launcher cannot be registered
+            // once the activity has started. The answer is the permission's own state, read when
+            // the callback runs; the value that is passed in is not used. The launcher does not
+            // say which launch an answer belongs to: the controller has no more than one open.
+            microphoneRequest = bridge.registerForActivityResult(new ActivityResultContracts.RequestPermission(), (granted) -> {
+                RecordingController controller = recording;
+                if (controller != null) {
+                    controller.onMicrophoneAnswer();
+                }
+            });
+        } catch (RuntimeException e) {
+            // A recording with audio that needs the dialog rejects; everything else works.
+            Logger.error(getLogTag(), "the microphone permission request could not be registered", e);
+        }
+    }
 
     @PluginMethod
     public void start(PluginCall call) {
@@ -88,6 +133,13 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
                         CameraXPreviewSession activeSession = session;
                         if (activeSession == null) {
                             call.reject(ERROR_NOT_RUNNING);
+                            return;
+                        }
+
+                        if (!recording.isIdle()) {
+                            // From the claim of a recording's start to its last event: the lens
+                            // that records is the lens the recording was started on.
+                            call.reject(RecordingController.ERROR_FLIP_WHILE_RECORDING);
                             return;
                         }
 
@@ -202,7 +254,20 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
                     @Override
                     public void run() {
                         CameraXPreviewSession activeSession = session;
-                        if (activeSession == null || !activeSession.hasCamera()) {
+                        if (activeSession == null) {
+                            call.reject(ERROR_NOT_RUNNING);
+                            return;
+                        }
+
+                        if (!recording.isIdle()) {
+                            // The sampling use case is not bound next to a recording. Said from
+                            // the claim of its start on, as flip() says it - also while the
+                            // microphone dialog has the app paused and the camera is released.
+                            call.reject(RecordingController.ERROR_SAMPLE_WHILE_RECORDING);
+                            return;
+                        }
+
+                        if (!activeSession.hasCamera()) {
                             call.reject(ERROR_NOT_RUNNING);
                             return;
                         }
@@ -253,6 +318,11 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
                         CameraXPreviewSession activeSession = session;
                         if (activeSession != null) {
                             session = null;
+                            // A recording is asked to stop before its camera goes, in this same
+                            // turn, and nobody waits for it: its file is finished after the preview
+                            // is gone and handed out by the next stopRecordVideo(). A recording
+                            // that had not started yet is cancelled and its call rejected.
+                            recording.onPreviewStopping(activeSession);
                             // Unbinds the session's own use cases, puts the torch out and removes
                             // its container. The calls above are settled, so nothing it does can
                             // settle one again.
@@ -340,14 +410,59 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
             );
     }
 
+    /**
+     * Starts a recording on the lens in use. It resolves, with nothing, when the recorder reports
+     * that it has started, and rejects when it does not start.
+     *
+     * <p>{@code withFlash} lights the torch for the recording on a lens that has one.
+     * {@code maxDuration} is in milliseconds; the recording ends by itself when it is reached, and
+     * 0, or none, is no limit. {@code position}, {@code width} and {@code height} are accepted and
+     * not used, as before: the recording is of the lens and of the rectangle of the preview. Audio
+     * is recorded unless the preview was started with {@code disableAudio}.
+     */
     @PluginMethod
     public void startRecordVideo(final PluginCall call) {
-        rejectUntilNextStage(call, "startRecordVideo");
+        final boolean withFlash = Boolean.TRUE.equals(call.getBoolean("withFlash", false));
+        final Integer maxDuration = call.getInt("maxDuration", 0);
+        bridge
+            .getActivity()
+            .runOnUiThread(
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        CameraXPreviewSession activeSession = session;
+                        // Saved first: from here on the controller answers the call, by its id,
+                        // whether it turns it away at once or keeps it until the recorder starts.
+                        bridge.saveCall(call);
+                        recording.start(
+                            call.getCallbackId(),
+                            withFlash,
+                            maxDuration != null ? maxDuration : 0,
+                            activeSession != null && activeSession.hasCamera() ? activeSession : null
+                        );
+                    }
+                }
+            );
     }
 
+    /**
+     * Stops the recording and resolves {@code { videoFilePath }} when its file is finished. A
+     * recording that has ended already - by its {@code maxDuration}, a pause, a {@code stop()} of
+     * the preview, or an error - is collected by this call too, once, with or without a preview.
+     */
     @PluginMethod
-    public void stopRecordVideo(PluginCall call) {
-        rejectUntilNextStage(call, "stopRecordVideo");
+    public void stopRecordVideo(final PluginCall call) {
+        bridge
+            .getActivity()
+            .runOnUiThread(
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        bridge.saveCall(call);
+                        recording.stop(call.getCallbackId(), hasCamera());
+                    }
+                }
+            );
     }
 
     @PluginMethod
@@ -384,6 +499,8 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
         final Boolean storeToFile = call.getBoolean("storeToFile", false);
         final Boolean enableOpacity = call.getBoolean("enableOpacity", false);
         final Boolean enableZoom = call.getBoolean("enableZoom", false);
+        // For the recordings of this preview: no microphone is asked for and no audio is recorded.
+        final boolean disableAudio = Boolean.TRUE.equals(call.getBoolean("disableAudio", false));
         final Boolean disableExifHeaderStripping = call.getBoolean("disableExifHeaderStripping", true);
         final Boolean lockOrientation = call.getBoolean("lockAndroidOrientation", false);
 
@@ -439,10 +556,12 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
                                 disableExifHeaderStripping,
                                 toBack,
                                 enableOpacity,
-                                enableZoom
+                                enableZoom,
+                                disableAudio
                             );
                             ViewGroup parent = (ViewGroup) webView.getParent();
                             newSession = new CameraXPreviewSession(activity, parent, webView, config, CameraPreview.this, null);
+                            newSession.setRecordingListener(recordingEvents);
 
                             // NOTE: we don't invoke call.resolve here because it must be invoked in onCameraStarted,
                             // which fires only once the preview has shown its first frame. Resolving earlier reported
@@ -555,6 +674,7 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
     @Override
     protected void handleOnResume() {
         super.handleOnResume();
+        recording.onHostResume();
         CameraXPreviewSession activeSession = session;
         if (activeSession != null) {
             activeSession.onHostResume();
@@ -565,6 +685,10 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
     protected void handleOnPause() {
         super.handleOnPause();
         CameraXPreviewSession activeSession = session;
+        // A recording is asked to stop first; the camera is released right after, in this turn, and
+        // does not wait for the file. The pause of the microphone dialog itself changes nothing for
+        // the recording that waits for its answer.
+        recording.onHostPause(activeSession);
         if (activeSession != null) {
             activeSession.onHostPause();
         }
@@ -583,6 +707,10 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
     protected void handleOnDestroy() {
         CameraXPreviewSession activeSession = session;
         session = null;
+        // Settles the recording calls that wait and lets go of this plugin: the recorder may
+        // report after the activity is gone, and what it reaches then holds nothing of it.
+        recording.onDestroy();
+        mainHandler.removeCallbacksAndMessages(null);
         if (activeSession != null) {
             // Rejects whatever is still waiting, with the messages a destroyed preview has always
             // used, and releases the camera.
@@ -681,16 +809,124 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
     }
 
     /**
-     * Rejects a method that migration stage 3C adds. Without a running camera it rejects as
-     * it always has; with one, the message names the method and the stage, so a caller can tell a
-     * missing feature of this build from a failure.
+     * What the recording controller needs of the plugin: the saved calls, the microphone
+     * permission and a clock. The controller lets go of it when the plugin is destroyed.
      */
-    private void rejectUntilNextStage(PluginCall call, String method) {
-        if (!hasCamera()) {
-            call.reject(ERROR_NOT_RUNNING);
-            return;
+    private final class RecordingHost implements RecordingController.Host {
+
+        @Override
+        public void resolveStart(String callbackId) {
+            PluginCall call = bridge.getSavedCall(callbackId);
+            if (call == null) {
+                Logger.debug(getLogTag(), "startRecordVideo resolved with no saved call; ignoring");
+                return;
+            }
+            call.resolve();
+            bridge.releaseCall(call);
         }
-        call.reject(method + NEXT_STAGE_PLACEHOLDER);
+
+        @Override
+        public void resolveStop(String callbackId, String videoFilePath) {
+            PluginCall call = bridge.getSavedCall(callbackId);
+            if (call == null) {
+                Logger.debug(getLogTag(), "stopRecordVideo resolved with no saved call; ignoring");
+                return;
+            }
+            JSObject result = new JSObject();
+            result.put("videoFilePath", videoFilePath);
+            call.resolve(result);
+            bridge.releaseCall(call);
+        }
+
+        @Override
+        public void reject(String callbackId, String message) {
+            PluginCall call = bridge.getSavedCall(callbackId);
+            if (call == null) {
+                Logger.debug(getLogTag(), "no saved recording call to reject with: " + message);
+                return;
+            }
+            call.reject(message);
+            bridge.releaseCall(call);
+        }
+
+        @Override
+        public boolean isMicrophoneDeclared() {
+            return PermissionHelper.hasDefinedPermission(getContext(), RECORD_AUDIO);
+        }
+
+        @Override
+        public boolean isMicrophoneGranted() {
+            return ContextCompat.checkSelfPermission(getContext(), RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+        }
+
+        @Override
+        public void requestMicrophone() {
+            ActivityResultLauncher<String> request = microphoneRequest;
+            if (request == null) {
+                throw new IllegalStateException("the microphone permission cannot be requested from this activity");
+            }
+            request.launch(RECORD_AUDIO);
+        }
+
+        @Override
+        public Object schedule(Runnable task, long delayMs) {
+            mainHandler.postDelayed(task, delayMs);
+            return task;
+        }
+
+        @Override
+        public void cancel(Object scheduled) {
+            mainHandler.removeCallbacks((Runnable) scheduled);
+        }
+
+        @Override
+        public void log(String line) {
+            Log.i(CameraXPreviewSession.TAG, line);
+        }
+    }
+
+    /**
+     * Passes the reports of a session, and of a recorder, on to the controller. A recorder keeps
+     * its listener until its file is finished, which can be after the activity is gone: this holds
+     * the controller only, and the controller lets go of the plugin when it is destroyed.
+     */
+    static final class RecordingEvents implements CameraXPreviewSession.RecordingListener {
+
+        private final RecordingController controller;
+
+        RecordingEvents(RecordingController controller) {
+            this.controller = controller;
+        }
+
+        @Override
+        public void onIdlePreviewReady(CameraXPreviewSession session) {
+            controller.onPreviewReady(session);
+        }
+
+        @Override
+        public void onRecordingSetReady(CameraXPreviewSession session, long id) {
+            controller.onRecordingSetReady(session, id);
+        }
+
+        @Override
+        public void onRecordingSetFailed(CameraXPreviewSession session, long id, String reason) {
+            controller.onRecordingSetFailed(session, id, reason);
+        }
+
+        @Override
+        public void onPreviewFailed(CameraXPreviewSession session, String reason) {
+            controller.onPreviewFailed(session, reason);
+        }
+
+        @Override
+        public void onRecorderStarted(long id) {
+            controller.onStarted(id);
+        }
+
+        @Override
+        public void onRecorderFinalized(long id, int error, int audioState) {
+            controller.onFinalized(id, error, audioState);
+        }
     }
 
     /**

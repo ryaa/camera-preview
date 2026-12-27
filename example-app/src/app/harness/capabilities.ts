@@ -7,11 +7,10 @@
  * It describes the plugin as it is today, including behaviour that contradicts the TypeScript
  * documentation. It is not a statement of what the plugin should do.
  *
- * Android is described at stage 3B of its migration from Camera1 to CameraX, an intermediate state
- * that is not released: preview, readiness, flip, still capture, sampling, flash and torch, opacity,
- * pinch zoom and tap to focus run on CameraX; the two recording methods keep their entry points and
- * reject with a fixed message until stage 3C adds them. Those entries carry the note
- * `ANDROID_NEXT_STAGE`.
+ * Android is described at stage 3C of its migration from Camera1 to CameraX: every method runs on
+ * CameraX, video recording included. A recording that ends without a `stopRecordVideo()` waiting for
+ * it - at its `maxDuration`, when the app is paused, when the preview is stopped - leaves one
+ * outcome, a file or an error, that the next `stopRecordVideo()` collects.
  */
 
 export type HarnessPlatform = 'android' | 'ios' | 'web';
@@ -69,12 +68,8 @@ const yes = (note?: string): PlatformSupport => ({ level: 'supported', note });
 const partial = (note: string): PlatformSupport => ({ level: 'partial', note });
 const no = (note: string): PlatformSupport => ({ level: 'unsupported', note });
 
-/** The message suffix the Android backend rejects with for a method the rest of migration stage 3 adds. */
-export const ANDROID_NEXT_STAGE = 'not available in this build (migration stage 3b)';
-/** A method that rejects with `<method> is ANDROID_NEXT_STAGE`. */
-const nextStage = (): PlatformSupport => no(`rejects: ${ANDROID_NEXT_STAGE}`);
-/** An option of such a method. */
-const nextStageOption = (): PlatformSupport => no(`the method rejects: ${ANDROID_NEXT_STAGE}`);
+/** A recording option Android accepts and does not use. */
+const ANDROID_RECORDS_THE_PREVIEW = 'accepted and ignored: the lens in use and the preview rectangle are recorded';
 
 export const COVERAGE_ITEMS: readonly CoverageItem[] = [
   // Methods
@@ -165,7 +160,9 @@ export const COVERAGE_ITEMS: readonly CoverageItem[] = [
     label: 'startRecordVideo()',
     exercisedBy: 'Live → Record → Start',
     support: {
-      android: nextStage(),
+      android: yes(
+        'resolves once the recorder has started; records audio, and asks for the microphone itself, unless the preview was started with disableAudio',
+      ),
       ios: partial('recording is not implemented: with a preview running the call never settles and no file is written'),
       web: no('rejects as unimplemented'),
     },
@@ -176,7 +173,9 @@ export const COVERAGE_ITEMS: readonly CoverageItem[] = [
     label: 'stopRecordVideo()',
     exercisedBy: 'Live → Record → Stop',
     support: {
-      android: nextStage(),
+      android: yes(
+        'resolves { videoFilePath }; also collects, once, what a recording left that ended by itself, with or without a preview running',
+      ),
       ios: partial('never settles, and stops nothing: recording is not implemented'),
       web: no('rejects as unimplemented'),
     },
@@ -299,7 +298,7 @@ export const COVERAGE_ITEMS: readonly CoverageItem[] = [
     label: 'disableAudio',
     exercisedBy: 'Configure → Behaviour; record with and without audio',
     support: {
-      android: partial(`ignored; recording is ${ANDROID_NEXT_STAGE}`),
+      android: yes('recordings of this preview have no audio track, and the microphone is not asked for'),
       ios: yes(),
       web: yes('omitting it asks for the microphone'),
     },
@@ -399,21 +398,21 @@ export const COVERAGE_ITEMS: readonly CoverageItem[] = [
     kind: 'call-option',
     label: 'startRecordVideo: position',
     exercisedBy: 'Live → Record',
-    support: { android: nextStageOption(), ios: no('ignored'), web: no('method rejects') },
+    support: { android: partial(ANDROID_RECORDS_THE_PREVIEW), ios: no('ignored'), web: no('method rejects') },
   },
   {
     id: 'startRecordVideo.width',
     kind: 'call-option',
     label: 'startRecordVideo: width',
     exercisedBy: 'Live → Record',
-    support: { android: nextStageOption(), ios: no('ignored'), web: no('method rejects') },
+    support: { android: partial(ANDROID_RECORDS_THE_PREVIEW), ios: no('ignored'), web: no('method rejects') },
   },
   {
     id: 'startRecordVideo.height',
     kind: 'call-option',
     label: 'startRecordVideo: height',
     exercisedBy: 'Live → Record',
-    support: { android: nextStageOption(), ios: no('ignored'), web: no('method rejects') },
+    support: { android: partial(ANDROID_RECORDS_THE_PREVIEW), ios: no('ignored'), web: no('method rejects') },
   },
   {
     id: 'startRecordVideo.withFlash',
@@ -421,7 +420,11 @@ export const COVERAGE_ITEMS: readonly CoverageItem[] = [
     label: 'startRecordVideo: withFlash',
     exercisedBy: 'Live → Record',
     undeclared: true,
-    support: { android: nextStageOption(), ios: no('ignored'), web: no('method rejects') },
+    support: {
+      android: yes('the torch is lit for the length of the recording, on a lens with a flash unit'),
+      ios: no('ignored'),
+      web: no('method rejects'),
+    },
   },
   {
     id: 'startRecordVideo.maxDuration',
@@ -429,7 +432,13 @@ export const COVERAGE_ITEMS: readonly CoverageItem[] = [
     label: 'startRecordVideo: maxDuration',
     exercisedBy: 'Live → Record',
     undeclared: true,
-    support: { android: nextStageOption(), ios: no('ignored'), web: no('method rejects') },
+    support: {
+      android: yes(
+        'milliseconds; 0 or omitted means no limit; at the limit the recording ends by itself and stopRecordVideo() collects it',
+      ),
+      ios: no('ignored'),
+      web: no('method rejects'),
+    },
   },
 ];
 

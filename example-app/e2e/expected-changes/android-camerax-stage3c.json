@@ -1,15 +1,14 @@
 {
- "title": "Android CameraX backend, migration stage 3B",
+ "title": "Android CameraX backend, migration stage 3C",
  "comment": [
-  "Judges the CameraX backend at migration stage 3B against the recorded Camera1 snapshots in e2e/baseline/, which are not modified.",
+  "Judges the CameraX backend at migration stage 3C against the recorded Camera1 snapshots in e2e/baseline/, which are not modified.",
   "Every difference and every check that no longer passes is named here with the decision or correction it implements.",
-  "Entries under a decision listed in \"temporary\" describe a limitation of this intermediate stage; the stage that removes the limitation removes the entries.",
-  "Derived from the stage 3A manifest: flash, torch and opacity are implemented, so nothing here accepts a placeholder rejection of getSupportedFlashModes, setFlashMode or setOpacity; only the two recording methods are still deferred.",
-  "Design references: review-artifacts of the migration, design revision 3 (decisions D…, corrections C…).",
-  "A rule names the method or the case it applies to and the exact message: a placeholder message on any other path, or another method's message on a placeholder path, is not an expected change.",
+  "Derived from the stage 3B manifest: startRecordVideo and stopRecordVideo are implemented, so nothing here accepts a placeholder rejection of any method, a recording without a file or a call that does not settle. No entry is temporary.",
+  "What differs from Camera1 about recording is what the design changed on purpose, each on its own path and with its exact message: the calls made during a recording (C9 to C11), stopRecordVideo with nothing recorded (C12), the recording that is kept when the preview is stopped (F2) and the microphone permission (D5).",
+  "Design references: review-artifacts of the migration, design revision 3 (decisions D…, corrections C…, part F).",
   "The recorded snapshots were taken with cameras that report a flash unit. A camera without one reports no flash modes (D6); such a device needs its own entries and has none here."
  ],
- "backendMarker": "backend=camerax stage=3b",
+ "backendMarker": "backend=camerax stage=3c",
  "decisions": {
   "D1": "capture() returns the part of the camera frame that the preview rectangle shows: same aspect and framing as the preview. The still stream is chosen under the default ceiling of 2 097 152 pixels (design revision 3, B.2/B.3), so dimensions differ from the size Camera1 picked.",
   "D1s": "captureSample() returns one frame of the analysis stream, cut to the part the preview rectangle shows and turned upright; it is never mirrored and is base64 whatever storeToFile says. Same aspect and framing as the preview, at the analysis stream's resolution. Camera1 returned the whole preview buffer.",
@@ -22,96 +21,15 @@
   "C13": "The camera orientation follows a turn of the display also when the preview rectangle keeps its dimensions (fixed-size wide or square rectangle).",
   "C1": "setOpacity() settles. With enableOpacity: true it resolves once the alpha is applied to the preview view; without it the call resolves at once and changes nothing. Camera1 saved the call and never settled it.",
   "D6": "getSupportedFlashModes() reports exactly off, auto, on and torch for a lens with a flash unit and an empty list for a lens without one. Camera1 passed the camera's own list through, which on the front camera of these emulators also named red-eye.",
-  "S3": "Temporary: startRecordVideo and stopRecordVideo reject with \"<method> is not available in this build (migration stage 3b)\" while a camera is running. Stage 3C implements them."
+  "C9": "A second startRecordVideo() while a recording is in progress rejects with \"a video recording is already in progress\"; the recording goes on and the app keeps running. With Camera1 the app process ended.",
+  "C10": "captureSample() while a recording is in progress rejects with \"captureSample is not available while recording\". With Camera1 the call never settled.",
+  "C11": "flip() while a recording is in progress rejects with \"a video recording is in progress\": the lens that records is the lens the recording was started on. With Camera1 the call resolved.",
+  "C12": "stopRecordVideo() with a preview running and nothing recorded rejects with \"no video recording in progress\" instead of the text of an internal exception.",
+  "F2": "Design part F.2: a recording that ends without a stopRecordVideo() waiting for it - here because stop() took the preview down - keeps its outcome, and the next stopRecordVideo() resolves the file, with or without a preview. With Camera1 the file could no longer be obtained.",
+  "D5": "Recording audio: the plugin asks for RECORD_AUDIO itself at the first recording that needs it, so a startRecordVideo() without the permission shows the system dialog and waits for the answer. With Camera1 the app process ended."
  },
- "temporary": [
-  "S3"
- ],
+ "temporary": [],
  "rules": [
-  {
-   "id": "placeholder-message-startRecordVideo",
-   "decision": "S3",
-   "path": "^[^.]+\\.startRecordVideo(:[^.]+)?\\.error$",
-   "actual": {
-    "equals": "startRecordVideo is not available in this build (migration stage 3b)"
-   }
-  },
-  {
-   "id": "placeholder-message-stopRecordVideo",
-   "decision": "S3",
-   "path": "^[^.]+\\.stopRecordVideo(:[^.]+)?\\.error$",
-   "actual": {
-    "equals": "stopRecordVideo is not available in this build (migration stage 3b)"
-   }
-  },
-  {
-   "id": "placeholder-message-second-start",
-   "decision": "S3",
-   "path": "^R3\\.second-startRecordVideo\\.error$",
-   "actual": {
-    "equals": "startRecordVideo is not available in this build (migration stage 3b)"
-   }
-  },
-  {
-   "id": "placeholder-outcome",
-   "decision": "S3",
-   "path": "^[^.]+\\.(startRecordVideo|stopRecordVideo)(:[^.]+)?\\.outcome$",
-   "expected": {
-    "matches": "^(resolved|unsettled)$"
-   },
-   "actual": {
-    "equals": "rejected"
-   }
-  },
-  {
-   "id": "placeholder-no-result",
-   "decision": "S3",
-   "path": "^[^.]+\\.(startRecordVideo|stopRecordVideo)(:[^.]+)?\\.(result|image)$",
-   "expected": {
-    "present": true
-   },
-   "actual": {
-    "absent": true
-   }
-  },
-  {
-   "id": "placeholder-no-recording-file",
-   "decision": "S3",
-   "path": "^R2?\\.recording:container$",
-   "expected": {
-    "present": true
-   },
-   "actual": {
-    "absent": true
-   }
-  },
-  {
-   "id": "placeholder-stop-after-interruption",
-   "decision": "S3",
-   "path": "^R[34]\\.[^.]+\\.stopRecordVideoAfterwards$",
-   "actual": {
-    "equals": "rejected: stopRecordVideo is not available in this build (migration stage 3b)"
-   }
-  },
-  {
-   "id": "placeholder-second-start-no-longer-ends-the-app",
-   "decision": "S3",
-   "path": "^R3\\.second-startRecordVideo\\.outcome$",
-   "expected": {
-    "equals": "app-terminated"
-   },
-   "actual": {
-    "equals": "rejected"
-   }
-  },
-  {
-   "id": "placeholder-app-survives",
-   "decision": "S3",
-   "path": "^(R3\\.second-startRecordVideo|U\\.startRecordVideo)\\.(appSurvived|appSurvivedStopRecordVideo)$",
-   "actual": {
-    "equals": true
-   }
-  },
   {
    "id": "quality-out-of-range",
    "decision": "D17",
@@ -121,17 +39,6 @@
    },
    "actual": {
     "equals": "quality must be between 0 and 100"
-   }
-  },
-  {
-   "id": "no-recording-so-the-sample-of-R3-resolves",
-   "decision": "S3",
-   "path": "^R3\\.captureSample\\.outcome$",
-   "expected": {
-    "equals": "unsettled"
-   },
-   "actual": {
-    "equals": "resolved"
    }
   },
   {
@@ -154,6 +61,124 @@
    },
    "actual": {
     "absent": true
+   }
+  },
+  {
+   "id": "stop-with-nothing-recorded-says-so",
+   "decision": "C12",
+   "path": "^R\\.stopRecordVideo:nothing-recording\\.error$",
+   "expected": {
+    "equals": "Attempt to invoke virtual method 'void android.media.MediaRecorder.stop()' on a null object reference"
+   },
+   "actual": {
+    "equals": "no video recording in progress"
+   }
+  },
+  {
+   "id": "second-start-is-rejected",
+   "decision": "C9",
+   "path": "^R3\\.second-startRecordVideo\\.outcome$",
+   "expected": {
+    "equals": "app-terminated"
+   },
+   "actual": {
+    "equals": "rejected"
+   }
+  },
+  {
+   "id": "second-start-message",
+   "decision": "C9",
+   "path": "^R3\\.second-startRecordVideo\\.error$",
+   "expected": {
+    "absent": true
+   },
+   "actual": {
+    "equals": "a video recording is already in progress"
+   }
+  },
+  {
+   "id": "second-start-no-longer-ends-the-app",
+   "decision": "C9",
+   "path": "^R3\\.second-startRecordVideo\\.(appSurvived|appSurvivedStopRecordVideo)$",
+   "actual": {
+    "equals": true
+   }
+  },
+  {
+   "id": "second-start-leaves-the-recording",
+   "decision": "C9",
+   "path": "^R3\\.second-startRecordVideo\\.stopRecordVideoAfterwards$",
+   "expected": {
+    "absent": true
+   },
+   "actual": {
+    "equals": "resolved"
+   }
+  },
+  {
+   "id": "sample-during-a-recording-is-rejected",
+   "decision": "C10",
+   "path": "^R3\\.captureSample\\.outcome$",
+   "expected": {
+    "equals": "unsettled"
+   },
+   "actual": {
+    "equals": "rejected"
+   }
+  },
+  {
+   "id": "sample-during-a-recording-message",
+   "decision": "C10",
+   "path": "^R3\\.captureSample\\.error$",
+   "expected": {
+    "absent": true
+   },
+   "actual": {
+    "equals": "captureSample is not available while recording"
+   }
+  },
+  {
+   "id": "flip-during-a-recording-is-rejected",
+   "decision": "C11",
+   "path": "^R3\\.flip\\.outcome$",
+   "expected": {
+    "equals": "resolved"
+   },
+   "actual": {
+    "equals": "rejected"
+   }
+  },
+  {
+   "id": "flip-during-a-recording-message",
+   "decision": "C11",
+   "path": "^R3\\.flip\\.error$",
+   "expected": {
+    "absent": true
+   },
+   "actual": {
+    "equals": "a video recording is in progress"
+   }
+  },
+  {
+   "id": "recording-kept-when-the-preview-is-stopped",
+   "decision": "F2",
+   "path": "^R3\\.stop\\.stopRecordVideoAfterwards$",
+   "expected": {
+    "equals": "rejected: Camera is not running"
+   },
+   "actual": {
+    "equals": "resolved"
+   }
+  },
+  {
+   "id": "recording-without-the-permission-no-longer-ends-the-app",
+   "decision": "D5",
+   "path": "^U\\.startRecordVideo\\.appSurvived$",
+   "expected": {
+    "equals": false
+   },
+   "actual": {
+    "equals": true
    }
   }
  ],
@@ -1015,63 +1040,11 @@
  },
  "checks": [
   {
-   "id": "R/start-resolves-immediately",
-   "decision": "S3",
-   "actual": {
-    "matches": "^\\{\"outcome\":\"rejected\",\"error\":\"startRecordVideo is not available in this build \\(migration stage 3b\\)\",\"ms\":\\d+\\}$"
-   }
-  },
-  {
-   "id": "R/stop-returns-path",
-   "decision": "S3",
-   "actual": {
-    "equals": "stopRecordVideo is not available in this build (migration stage 3b)"
-   }
-  },
-  {
-   "id": "R/file-is-playable-container",
-   "decision": "S3",
-   "actual": {
-    "equals": null
-   }
-  },
-  {
-   "id": "R2/start-resolves",
-   "decision": "S3",
-   "actual": {
-    "equals": {
-     "outcome": "rejected",
-     "error": "startRecordVideo is not available in this build (migration stage 3b)"
-    }
-   }
-  },
-  {
-   "id": "R2/stop-returns-path",
-   "decision": "S3",
-   "actual": {
-    "equals": "stopRecordVideo is not available in this build (migration stage 3b)"
-   }
-  },
-  {
-   "id": "R2/file-is-readable",
-   "decision": "S3",
-   "actual": {
-    "equals": "no file path in the result: \"stopRecordVideo is not available in this build (migration stage 3b)\""
-   }
-  },
-  {
-   "id": "R2/max-duration-honoured",
-   "decision": "S3",
-   "actual": {
-    "equals": "no file path in the result: \"stopRecordVideo is not available in this build (migration stage 3b)\""
-   }
-  },
-  {
    "id": "U/crashes-without-microphone",
-   "decision": "S3",
+   "decision": "D5",
    "actual": {
     "equals": {
-     "startRecordVideo": "rejected",
+     "startRecordVideo": "no-result",
      "appSurvived": true
     }
    }

@@ -455,6 +455,40 @@ public class GenerationEvidenceTest {
         }
     }
 
+    /**
+     * The two generations of a recording. The one it is bound on is nobody's start or flip and
+     * arms no wait of the session: the recording's own deadline bounds it, and when that runs out
+     * the idle use cases are bound again - a recording that cannot start must not fail the
+     * preview. The one that brings the idle use cases back is a replacement like any other, with
+     * the bounded wait whose expiry marks the session failed.
+     */
+    @Test
+    public void theGenerationOfARecordingArmsNoSessionWaitAndTheOneThatEndsItDoes() {
+        Token ready = readySession();
+
+        Generation recording = bind(Reason.RECORDING);
+        assertFalse("the recording's own deadline bounds it", Reason.RECORDING.isInternalReplacement());
+        assertEquals(Operation.NONE, recording.transferred);
+        assertFalse(recording.staleStartConsumed);
+        assertEquals("no recovery wait: its expiry would fail the preview", 0L, recording.recoveryExpiresAtMs);
+        assertEquals(0L, evidence.recoveryExpiresAtMs());
+        assertFalse("not ready until its own slot streams", evidence.isReady());
+        assertEquals(Settlement.IGNORED, evidence.onStreaming(ready));
+        Token recordingSlot = firstSlot(recording);
+        assertEquals("its first frame settles nobody's call", Settlement.NONE, evidence.onStreaming(recordingSlot));
+        assertTrue(evidence.isReady());
+
+        Generation idle = bind(Reason.RECORDING_END);
+        assertTrue(Reason.RECORDING_END.isInternalReplacement());
+        assertEquals(Operation.NONE, idle.transferred);
+        assertEquals(clock.now + GenerationEvidence.PREVIEW_READY_TIMEOUT_MS, idle.recoveryExpiresAtMs);
+        assertFalse(evidence.isReady());
+        assertEquals("a frame of the recording's generation changes nothing", Settlement.IGNORED, evidence.onStreaming(recordingSlot));
+        assertEquals(Settlement.NONE, evidence.onStreaming(firstSlot(idle)));
+        assertTrue(evidence.isReady());
+        assertEquals("the wait is disarmed", 0L, evidence.recoveryExpiresAtMs());
+    }
+
     @Test
     public void aLargerStillStreamThatNeverShowsAFrameFailsTheSessionWhenItsWaitRunsOut() {
         readySession();

@@ -70,6 +70,7 @@
 // Each pair is kept: <case>-<name>-preview.png, <case>-<name>.jpg and <case>-<name>-landmarks.json
 // with the bounds and the result. With any other camera picture these checks are reported as not
 // run; --require-scene makes a missing scene a failure instead.
+import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -82,17 +83,20 @@ import { alphaFromMeans, alphaFromPixels, colorDistance, meanColor, pixelDiffere
 import { connect } from './lib/cdp.mjs';
 import { attachHarness } from './lib/harness-client.mjs';
 import { judgeFailedStart, judgeRecovery, judgeRedundantStop, parseHostOwned } from './lib/host-contract.mjs';
-import { extensionFor, inspectImage } from './lib/image-info.mjs';
+import { describeMp4, extensionFor, inspectImage } from './lib/image-info.mjs';
 import { jpegDetails } from './lib/jpeg-details.mjs';
 import { classifyFraming, loadExceptions, overflowOf } from './lib/framing.mjs';
 import { compareMarks, compareWithControls, findMarks, marksInPart, mirrored, oriented, withoutExif } from './lib/landmarks.mjs';
 import { coarse, middlePart, unlikeness } from './lib/likeness.mjs';
+import { describeMicrophone, manageMicrophone } from './lib/microphone.mjs';
 import { boundingBox, colorVariety, cropImage, decodePng, encodePng, isColor, isNotColor } from './lib/png.mjs';
+import { describeEnd, fileNameOf, isBinderThread, isEncoderThread, judgeReleases, judgeResourceGrowth, judgeSettlements, recorderReleases, recordingStory } from './lib/recording.mjs';
 import { createReport } from './lib/report.mjs';
 import { rememberRotation, restoreRotationVerified } from './lib/rotation.mjs';
 import { expectedForOversizeRequest, parseSizes } from './lib/still-streams.mjs';
 import { pinTestEmulator } from './lib/target.mjs';
 import { createTouch } from './lib/touch.mjs';
+import { frameContent, playInWebView } from './lib/video-playback.mjs';
 import { FIXED_RANGE_EPSILON, classifyZoomReading, createLensLedger, judgePinchPair, parsePinchEnd, pinchInput, pinchPlan, unreadableStillStreams, zoomCheckPlan } from './lib/zoom-reading.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -140,7 +144,7 @@ const { sleep } = device;
 const MAGENTA = [255, 0, 255];
 const MAGENTA_CSS = 'rgb(255, 0, 255)';
 const LOG_TAG = 'CameraXPreviewSession';
-const BACKEND_MARKER = 'backend=camerax stage=3b';
+const BACKEND_MARKER = 'backend=camerax stage=3c';
 /** The ceiling of a capture without usable size arguments: strictly fewer pixels than this. */
 const DEFAULT_PIXEL_BUDGET = 2048 * 1024;
 const QUALITY_MESSAGE = 'quality must be between 0 and 100';
@@ -320,9 +324,9 @@ async function decodeJpeg(bytes) {
  *
  * @returns {Promise<boolean|null>} whether the photo matched; null when there was no scene to compare
  */
-async function landmarks(t, name, capture, { front = false, exifPreserving = true, id = `${name}/landmarks`, what = name, shot = lastShot, origin = { x: 0, y: 0 }, picture = 'photo' } = {}) {
+async function landmarks(t, name, capture, { front = false, exifPreserving = true, id = `${name}/landmarks`, what = name, shot = lastShot, origin = { x: 0, y: 0 }, picture = 'photo', bound = null } = {}) {
   const title = `${what}: the scene's marks are at the same places in the preview on screen and in the whole ${picture} as displayed, within ${LANDMARK_TOLERANCE * 100} % of its width and height; the same ${picture} mirrored, upside down, shifted by 5 % or enlarged by 8 % is rejected`;
-  if (!shot?.box || !capture?.bytes || capture.image?.format !== 'jpeg') {
+  if (!shot?.box || (!capture?.decoded && (!capture?.bytes || capture.image?.format !== 'jpeg'))) {
     t.check({ id, title, pass: false, actual: { reason: 'no preview rectangle or no JPEG to compare', outcome: capture?.record?.outcome, error: capture?.record?.error } });
     return false;
   }
@@ -340,7 +344,8 @@ async function landmarks(t, name, capture, { front = false, exifPreserving = tru
     return null;
   }
 
-  const encoded = await decodeJpeg(capture.bytes);
+  // A frame of a recording comes decoded, as the player shows it; a photo is decoded here.
+  const encoded = capture.decoded ?? (await decodeJpeg(capture.bytes));
   const shown = oriented(encoded, capture.image.orientation ?? 1);
   const mirrorOfPreview = front && exifPreserving;
   const photoMarks = findMarks(mirrorOfPreview ? mirrored(shown) : shown);
@@ -351,7 +356,9 @@ async function landmarks(t, name, capture, { front = false, exifPreserving = tru
   // Where the rectangle the plugin laid out is on screen, against the preview that is visible
   // there. Normally the two coincide and the whole photo is compared. A rectangle that reaches
   // beyond what is visible is accepted only as a recorded exception (lib/framing.mjs).
-  const laidOut = size(boundLine().R);
+  // The rectangle is the one of the session the screenshot was taken of: the caller says which,
+  // when the session has bound anew since.
+  const laidOut = size((bound ?? boundLine()).R);
   const density = info.densityDpi / 160;
   let overflow = null;
   let framing = { kind: 'whole' };
@@ -376,7 +383,11 @@ async function landmarks(t, name, capture, { front = false, exifPreserving = tru
         ? mirrorOfPreview
           ? 'the sample mirrored (front camera: the preview is a mirror image, a sample is not)'
           : 'the sample as it is'
-        : mirrorOfPreview
+        : picture === 'video frame'
+          ? mirrorOfPreview
+            ? 'the frame mirrored (front camera: the preview is a mirror image, the recording is not)'
+            : 'the frame as it is played'
+          : mirrorOfPreview
           ? 'the photo mirrored (front camera, EXIF-preserving: the preview is a mirror image, the photo is not)'
           : 'the photo as displayed',
     marksCompared: whole.compared,
@@ -395,7 +406,7 @@ async function landmarks(t, name, capture, { front = false, exifPreserving = tru
   };
   const record = {
     preview: { file: `${stem}-preview.png`, screenshot: `${shot.name}.png`, boundsInScreenshot: shot.box, systemBands: bands, marks: previewMarks.length },
-    photo: { file: `${stem}.jpg`, encoded: [encoded.width, encoded.height], exifOrientation: capture.image.orientation ?? null, displayed: [shown.width, shown.height], mirroredForComparison: mirrorOfPreview, marks: photoMarks.length },
+    photo: { file: capture.file ?? `${stem}.jpg`, encoded: [encoded.width, encoded.height], exifOrientation: capture.image.orientation ?? null, displayed: [shown.width, shown.height], mirroredForComparison: mirrorOfPreview, marks: photoMarks.length },
     framing: { kind: framing.kind, rectangleLaidOut: laidOut && [laidOut.width, laidOut.height], rectangleBeyondThePreviewPx: overflow, exception: framing.exception?.id ?? null, reason: framing.reason ?? null },
     wholePhoto: whole,
   };
@@ -495,6 +506,9 @@ function backendLog() {
     .split('\n')
     .filter((line) => line.includes(LOG_TAG));
 }
+
+/** The lines that tell when each recorder was created, ended and released, the backend's and CameraX's own. */
+const recorderLog = () => device.adbRaw(['logcat', '-d', '-v', 'time', '-s', `${LOG_TAG}:V`, 'Recorder:D']).toString('utf8').split('\n');
 
 const lastLine = (pattern) => backendLog().filter((line) => pattern.test(line)).at(-1) ?? null;
 
@@ -1693,7 +1707,8 @@ defineCase('sample-rate', `Five samples a second for ${sampleSeconds} s (SMP-I05
       .filter((line) => /maxImages|Unable to acquire a buffer item|Too many images/.test(line)).length;
   await t.start({ position: 'rear', ...FULL });
   const warningsBefore = queueWarnings();
-  const installsBefore = countLines(/ analyzer installed on g/);
+  // Counted from a mark: over a minute the device log can lose its oldest lines, and a difference of two counts with them.
+  const mark = logMark();
   const total = sampleSeconds * 5;
   const outcomes = {};
   const callMs = [];
@@ -1717,7 +1732,7 @@ defineCase('sample-rate', `Five samples a second for ${sampleSeconds} s (SMP-I05
     perSecond: Math.round((total * 10_000) / elapsedMs) / 10,
     medianCallMs: sorted[Math.floor(sorted.length / 2)] ?? null,
     slowestCallMs: sorted.at(-1) ?? null,
-    analyzerInstalls: countLines(/ analyzer installed on g/) - installsBefore,
+    analyzerInstalls: logSince(mark, / analyzer installed on g/).length,
     imageQueueWarnings: queueWarnings() - warningsBefore,
   };
   measurements.sampleRate = result;
@@ -3048,6 +3063,1616 @@ defineCase('redundant-stop', 'A stop() with nothing running leaves the host as i
   measurements.redundantStop = { before, after, stop: stop.error ?? stop.outcome, hostOwned };
 });
 
+// ------------------------------------------------------------------ cases: video recording (stage 3C)
+
+const REC = {
+  NOTHING: 'no video recording in progress',
+  ALREADY: 'a video recording is already in progress',
+  FLIP: 'a video recording is in progress',
+  SAMPLE: 'captureSample is not available while recording',
+  GEOMETRY: 'capture is not available until the recording stops: the preview geometry changed',
+  NO_STILL: 'capture is not available while recording on this device',
+  DENIED: 'Permission failed: user denied access to microphone.',
+  CANCELLED: 'video recording was stopped before it started',
+  NO_OUTPUT: 'video recording failed: the output file is missing or empty',
+  UNDECLARED: 'the app does not declare the RECORD_AUDIO permission: add it to AndroidManifest.xml, or start the preview with disableAudio',
+};
+
+/** A plugin call straight through the bridge that says what it settled with, and after how long. */
+const plugin = (method, args = {}, waitMs = 15_000) =>
+  page.evaluate(
+    `(async () => {
+      const began = performance.now();
+      const call = window.Capacitor.nativePromise('CameraPreview', ${JSON.stringify(method)}, ${JSON.stringify(args)});
+      const unsettled = new Promise((resolve) => setTimeout(() => resolve({ outcome: 'unsettled' }), ${Number(waitMs)}));
+      const settled = await Promise.race([call.then((value) => ({ outcome: 'resolved', value: value ?? null }), (error) => ({ outcome: 'rejected', error: String(error?.message ?? error) })), unsettled]);
+      return { ...settled, ms: Math.round(performance.now() - began) };
+    })()`,
+    { timeoutMs: waitMs + 10_000 },
+  );
+
+/** Calls left pending in the page, made one right after the other in one turn of it: `pendingCall()` reads how each ended. */
+const beginCalls = (calls) =>
+  page.evaluate(
+    `(() => {
+      const pending = (window.__cphPending ??= {});
+      for (const [key, method, args] of ${JSON.stringify(calls)}) {
+        const began = performance.now();
+        pending[key] = { outcome: 'pending' };
+        window.Capacitor.nativePromise('CameraPreview', method, args).then(
+          (value) => { pending[key] = { outcome: 'resolved', value: value ?? null, ms: Math.round(performance.now() - began) }; },
+          (error) => { pending[key] = { outcome: 'rejected', error: String(error?.message ?? error), ms: Math.round(performance.now() - began) }; },
+        );
+      }
+      return true;
+    })()`,
+  );
+/** One call left pending, for a call that waits for a person. */
+const beginCall = (key, method, args = {}) => beginCalls([[key, method, args]]);
+async function pendingCall(key, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const state = await page.evaluate(`(window.__cphPending ?? {})[${JSON.stringify(key)}] ?? null`);
+    if ((state && state.outcome !== 'pending') || Date.now() > deadline) {
+      return state?.outcome === 'pending' ? { outcome: 'unsettled' } : (state ?? { outcome: 'unsettled' });
+    }
+    await sleep(150);
+  }
+}
+
+let microphoneManager = null;
+/** The app's microphone permission, changed only through here and put back when the run ends. */
+const microphone = () => (microphoneManager ??= manageMicrophone({ device, serial: target.serial, appId, cleanup }));
+
+/** Starts the app in a new process and attaches to it: withdrawing a permission ends the old one. */
+async function relaunch() {
+  page?.close();
+  device.tryShell(`am force-stop ${appId}`);
+  device.removeForward(port);
+  device.launch(appId);
+  await attach();
+  await harness.reset();
+}
+
+/**
+ * Makes the microphone permission what a case needs.
+ *
+ * @param {boolean} granted
+ * @param {{ forDialog?: boolean }} [options] `forDialog`: the system has to show its dialog, so what
+ *   it remembers of earlier answers is cleared as well. Without it only the grant is taken away
+ * @returns {Promise<string|null>} null when it is so now; otherwise why it could not be made so
+ */
+async function microphoneAs(granted, { forDialog = false } = {}) {
+  const manager = microphone();
+  if (!manager.usable) {
+    return manager.reason;
+  }
+  if (granted) {
+    manager.grant();
+  } else if (forDialog) {
+    if (!manager.answerCanBeTakenBack) {
+      return manager.whyAnAnswerStays;
+    }
+    manager.revokeForDialog();
+    await relaunch();
+  } else {
+    manager.revoke();
+    await relaunch();
+  }
+  const now = manager.state();
+  return now.granted === granted ? null : `the microphone permission is ${describeMicrophone(now)} after it was ${granted ? 'granted' : 'withdrawn'}`;
+}
+
+/**
+ * For a case that records with audio where it can: grants the microphone, or says why the case
+ * records without audio instead (an app that does not declare the permission, a device that is not
+ * a test emulator). A case that is about audio does not use this; it is skipped instead.
+ */
+async function audioWherePossible(t) {
+  const reason = await microphoneAs(true);
+  if (reason !== null) {
+    t.note(`recorded without audio (disableAudio): ${reason}`);
+  }
+  return reason === null;
+}
+
+/** What has the window focus: the app's activity, or the system's permission dialog. */
+const windowFocus = () => /mCurrentFocus=(.*)$/m.exec(device.tryShell('dumpsys window displays 2>/dev/null | grep mCurrentFocus'))?.[1]?.trim() ?? null;
+const isPermissionDialog = (focus) => /GrantPermissionsActivity/.test(focus ?? '');
+async function awaitFocus(wanted, timeoutMs = 6000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const focus = windowFocus();
+    if (wanted(focus) || Date.now() > deadline) {
+      return focus;
+    }
+    await sleep(200);
+  }
+}
+
+/** Collects what an earlier case may have left with the plugin, so that a case begins with nothing recorded. */
+async function drainRecording() {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const settled = await plugin('stopRecordVideo');
+    if (settled.outcome === 'rejected' && /no video recording in progress|Camera is not running/.test(settled.error)) {
+      return true;
+    }
+    await sleep(400);
+  }
+  return false;
+}
+
+/** Waits until isCameraStarted() says true. @returns {Promise<number|null>} after how many ms; null when it did not */
+async function awaitReady(timeoutMs = 5000) {
+  const began = Date.now();
+  for (;;) {
+    const probe = await harness.call('isCameraStarted');
+    if (probe.outcome === 'resolved' && probe.result?.value === true) {
+      return Date.now() - began;
+    }
+    if (Date.now() - began > timeoutMs) {
+      return null;
+    }
+    await sleep(100);
+  }
+}
+
+/** The names of the plugin's recordings in the app's cache directory. */
+const videoFiles = () =>
+  device
+    .tryShell(`run-as ${appId} ls cache`)
+    .split(/\s+/)
+    .filter((name) => /^videoTmp(_\d+)?\.mp4$/.test(name))
+    .sort();
+
+/**
+ * The recording calls of one case, with the mark in the device log they were made after: what the
+ * page saw is compared with what the plugin logged that it settled.
+ */
+function recordingLedger(t) {
+  const mark = logMark();
+  const calls = { starts: [], stops: [] };
+  const pathOf = (record) => record.video?.path ?? record.result?.videoFilePath ?? null;
+  return {
+    mark,
+    calls,
+    async start(args = {}) {
+      const record = await harness.call('startRecordVideo', args);
+      calls.starts.push({ outcome: record.outcome, error: record.error ?? null });
+      return record;
+    },
+    async stop() {
+      const record = await harness.call('stopRecordVideo');
+      const path = pathOf(record);
+      calls.stops.push({ outcome: record.outcome, error: record.error ?? null, path });
+      return { record, path };
+    },
+    /** A call that was made another way. */
+    add(kind, settled) {
+      calls[kind].push({ outcome: settled.outcome, error: settled.error ?? null, path: settled.value?.videoFilePath ?? null });
+      return settled;
+    },
+    story: () => recordingStory(logSince(mark)),
+    lines: (pattern) => logSince(mark, pattern),
+    settled(id = 'settled-once') {
+      const story = recordingStory(logSince(mark));
+      const verdict = judgeSettlements(story, calls);
+      t.check({
+        id,
+        title: `Every startRecordVideo() (${calls.starts.length}) and stopRecordVideo() (${calls.stops.length}) of this case was settled by the plugin exactly once, with the outcome the page saw; no recording ended twice and no file was handed out twice (counted from the plugin's own log)`,
+        pass: verdict.pass,
+        actual: verdict.pass ? verdict.native : verdict,
+      });
+      return story;
+    },
+  };
+}
+
+const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
+const rejectedWith = (record, message) => record.outcome === 'rejected' && record.error === message;
+
+/**
+ * A recorded file, judged from its bytes on the host and from the decoder of the app's WebView:
+ * that the plugin resolved a path, that the file is not empty, or that a promise resolved, proves
+ * none of this.
+ *
+ * @param {object} expected
+ * @param {boolean} expected.audio whether the recording was asked to have audio
+ * @param {[number, number]} expected.seconds the range its duration must be in
+ * @param {number|null} expected.aspect width / height of the preview rectangle it was started in
+ * @param {object|null} [expected.shot] the screenshot of the preview to compare a decoded frame with
+ * @param {object|null} [expected.bound] the fields of the "bound" line that belongs to that screenshot
+ * @param {{ x: number, y: number }} [expected.origin] where the rectangle was asked to be, in CSS pixels
+ * @param {string|null} [expected.video] the video stream of the recording ("1280x720"), to tell a stream set of one shape from a mixed one
+ */
+async function judgeRecording(t, name, path, { audio, seconds, aspect, shot = null, bound = null, video: videoStreamText = null, front = false, origin = { x: 0, y: 0 } }) {
+  const fileName = fileNameOf(path);
+  t.check({
+    id: `${name}/path`,
+    title: `${name}: stopRecordVideo() resolved the absolute path of a file of the plugin's own in the app's cache directory, videoTmp[_n].mp4`,
+    pass: fileName !== null,
+    actual: path ?? null,
+  });
+  if (fileName === null) {
+    return null;
+  }
+  let bytes = null;
+  let readError = null;
+  try {
+    bytes = device.readAppFile(appId, path);
+  } catch (error) {
+    readError = String(error.message ?? error);
+  }
+  const details = bytes && bytes.length > 0 ? describeMp4(bytes) : null;
+  const stem = `${t.id}-${fileSafe(name)}`;
+  if (bytes && bytes.length > 0) {
+    writeFileSync(join(outDir, `${stem}.mp4`), bytes);
+  }
+  const video = details?.video[0] ?? null;
+  t.check({
+    id: `${name}/container`,
+    title: `${name}: the file is an MP4 with exactly one video track, which has samples and media data`,
+    pass: !!details?.isMp4 && details.video.length === 1 && video.samples >= 5 && details.mediaBytes > 0,
+    actual: readError ?? { bytes: bytes?.length ?? null, mediaBytes: details?.mediaBytes ?? null, video: details?.video ?? null, other: details?.other ?? null },
+  });
+  t.check({
+    id: `${name}/audio-track`,
+    title: audio ? `${name}: the file has one audio track, with samples` : `${name}: the file has no audio track`,
+    pass: !!details && (audio ? details.audio.length === 1 && details.audio[0].samples > 0 : details.audio.length === 0),
+    actual: details?.audio ?? null,
+  });
+  t.check({
+    id: `${name}/duration`,
+    title: `${name}: the video track is between ${seconds[0].toFixed(2)} and ${seconds[1].toFixed(2)} s long`,
+    pass: !!video && video.durationSeconds >= seconds[0] && video.durationSeconds <= seconds[1],
+    actual: { videoSeconds: video?.durationSeconds ?? null, fileSeconds: details?.durationSeconds ?? null, samples: video?.samples ?? null },
+  });
+  t.check({
+    id: `${name}/shape`,
+    title: `${name}: the picture as it is played (the track's size with its rotation applied) has the shape of the preview rectangle the recording was started in, within 2 %`,
+    pass: !!video && aspect !== null && within(video.displayWidth / video.displayHeight, aspect, 0.02),
+    actual: { encoded: video && [video.width, video.height], rotation: video?.rotation ?? null, displayed: video && [video.displayWidth, video.displayHeight], rectangleAspect: aspect },
+  });
+
+  const playback = await playInWebView(page, path, { fractions: [0.5] });
+  const played = playback.ok ? playback.frames[0] : null;
+  const content = played ? frameContent(played.image) : null;
+  if (played) {
+    writeFileSync(join(outDir, `${stem}-frame.png`), played.pngBytes);
+  }
+  t.check({
+    id: `${name}/plays`,
+    title: `${name}: the app's WebView plays the file from the URL Capacitor gives it: it loads, seeks to the middle, decodes a frame there that shows a picture and has the size of the track as displayed, and its clock advances while it plays`,
+    pass:
+      playback.ok &&
+      content.isPicture &&
+      playback.played.advancedSeconds > 0.2 &&
+      (playback.played.decodedVideoFrames ?? 1) > 0 &&
+      playback.width === video?.displayWidth &&
+      playback.height === video?.displayHeight &&
+      Math.abs(playback.durationSeconds - (details?.durationSeconds ?? 0)) < 0.3,
+    actual: playback.ok ? { size: [playback.width, playback.height], durationSeconds: playback.durationSeconds, frameAtSeconds: played.timeSeconds, frameColours: content.distinct, played: playback.played } : playback.error,
+  });
+  const previewStream = size(bound?.preview);
+  const videoStream = size(videoStreamText);
+  const mixedShapes = !!previewStream && !!videoStream && !within(previewStream.width / previewStream.height, videoStream.width / videoStream.height, 0.01);
+  if (shot && played && !mixedShapes) {
+    await landmarks(
+      t,
+      name,
+      { decoded: played.image, file: `${stem}-frame.png`, image: { format: 'frame', encodedWidth: played.image.width, encodedHeight: played.image.height, orientation: 1 }, record: { outcome: 'resolved' } },
+      { front, exifPreserving: true, shot, bound, origin, picture: 'video frame' },
+    );
+  } else if (shot && played) {
+    // The preview stream and the video stream have different shapes. CameraX cuts both to one
+    // field on the understanding that a camera takes each of its streams from the centre of its
+    // sensor. A camera that does not - the emulator's cuts its 16:9 stream from the edge of its
+    // 4:3 picture - shows another part of the scene in the file than in the preview. Which camera
+    // this is cannot be told from here, so the comparison is measured and reported, not judged.
+    const previewMarks = findMarks(cropImage(shot.image, shot.box));
+    const frameMarks = findMarks(front ? mirrored(played.image) : played.image);
+    const compared = previewMarks.length >= 3 ? compareMarks(previewMarks, frameMarks, { tolerance: LANDMARK_TOLERANCE, bands: systemBands(shot) }) : null;
+    const displaced = compared ? compared.unmatched.filter((entry) => entry.in === 'preview' && entry.nearestInPicture).map((entry) => entry.nearestInPicture.distance) : [];
+    const measured = compared ? { frameMatchesThePreview: compared.pass, compared: compared.compared, unmatched: compared.unmatched.length, largestDisplacement: displaced.length > 0 ? Math.max(...displaced) : null } : { frameMatchesThePreview: null };
+    (measurements.mixedStreamShapes ??= []).push({ case: t.id, name, previewStream: bound.preview, videoStream: videoStreamText, ...measured });
+    t.skip({
+      id: `${name}/landmarks`,
+      title: `${name}: the scene's marks are at the same places in the preview on screen during the recording and in a frame of the file`,
+      reason: `not judged: the preview stream (${bound.preview}) and the video stream (${videoStreamText}) have different shapes, and whether they show one field depends on where this camera takes each stream from (P2). Measured here: ${compared ? (compared.pass ? `the frame matches the preview (${compared.compared} marks)` : `the frame shows another part of the scene (${compared.unmatched.length} marks not at their places, the largest displacement ${measured.largestDisplacement?.toFixed(3)} of the frame)`) : 'no test scene in the preview'}`,
+    });
+  }
+  (measurements.recordings ??= []).push({
+    case: t.id,
+    name,
+    file: fileName,
+    bytes: bytes?.length ?? null,
+    sha256: bytes ? sha256(bytes) : null,
+    video,
+    audio: details?.audio ?? null,
+    playedInWebView: playback.ok ? { size: [playback.width, playback.height], durationSeconds: playback.durationSeconds, ...playback.played } : playback.error,
+  });
+  return { details, video, playback, bytes };
+}
+
+/**
+ * Whether the preview shows the same part of the scene before a recording and during it. All
+ * streams of a recording are cut to the field they share; where the video stream has another shape
+ * than the idle preview stream, that field is not the idle preview's. Where the shapes are the same
+ * the field must be the same, and that is checked; where they differ, what was measured is reported.
+ */
+function judgeField(t, id, what, idle, set, before, during) {
+  const idleStream = size(idle.preview);
+  const videoStream = size(set.video);
+  const sameShape = !!idleStream && !!videoStream && within(idleStream.width / idleStream.height, videoStream.width / videoStream.height, 0.01);
+  const marksBefore = before?.box ? findMarks(cropImage(before.image, before.box)) : [];
+  const marksDuring = during?.box ? findMarks(cropImage(during.image, during.box)) : [];
+  const title = `${what}: the idle preview stream (${idle.preview}) and the video stream (${set.video}) have the same shape, and the preview shows the same part of the scene during the recording as before it, within ${LANDMARK_TOLERANCE * 100} %`;
+  if (marksBefore.length < 3 || marksDuring.length < 3) {
+    const reason = `the preview does not show the test scene (${marksBefore.length} and ${marksDuring.length} marks found)`;
+    if (requireScene) {
+      t.check({ id, title, pass: false, actual: { reason } });
+    } else {
+      t.skip({ id, title, reason });
+    }
+    return null;
+  }
+  const compared = compareWithControls(marksBefore, marksDuring, { tolerance: LANDMARK_TOLERANCE, bands: systemBands(before) });
+  const same = compared.pass && compared.controlsRejected;
+  (measurements.recordingField ??= []).push({ case: t.id, what, idlePreviewStream: idle.preview, videoStream: set.video, sameStreamShape: sameShape, sameField: same, compared: compared.compared, worst: compared.worst, unmatched: compared.unmatched.length });
+  if (sameShape) {
+    t.check({ id, title, pass: same, actual: { marksCompared: compared.compared, worstDistance: compared.worst, unmatched: compared.unmatched.length } });
+  } else {
+    t.note(`${what}: the preview shows ${same ? 'the same' : 'another'} part of the scene during the recording than before it - the idle preview stream is ${idle.preview}, the video stream ${set.video}, and the streams of a recording are cut to the field they share (${compared.unmatched.length} of the scene's marks moved by more than ${LANDMARK_TOLERANCE * 100} %); the frames of the file are compared with the preview as it is during the recording`);
+  }
+  return same;
+}
+
+/** withFlash: what the recording did about its light, against whether the lens in use has a flash unit. */
+function judgeLight(t, id, lens, flashUnit, light) {
+  const lit = light.filter((line) => line.startsWith('light requested')).length;
+  const released = light.filter((line) => line.startsWith('light released')).length;
+  t.check({
+    id,
+    title: `withFlash on the ${lens} lens: on a lens with a flash unit the light is asked for once, after the recorder started, and given up once when the recording ended; on a lens without one the recording says so and records`,
+    pass: flashUnit === 'true' ? lit === 1 && released === 1 : sameJson(light, ['no light, this lens has no flash unit']),
+    actual: { flashUnit, light },
+  });
+  if (flashUnit !== 'true') {
+    t.note(`withFlash could not light anything: the ${lens} lens of this device has no flash unit (a device capability; the torch itself is checked with seams by CameraXRecordingTest.r11 and on hardware in stage 4)`);
+  }
+}
+
+/** The fields of the last "bound" line of a generation that was opened for the given reason, since a mark. */
+const boundFor = (mark, reason) => fields(logSince(mark, new RegExp(` bound g=\\d+ .* reason=${reason} `)).at(-1));
+const generationsSince = (mark) => logSince(mark, / generation g\d+ /).length;
+/** The crop of a stream as it is displayed: turned by the stream's rotation. */
+const displayedAspect = (crop, degrees) => (crop ? (degrees % 180 === 0 ? crop.width / crop.height : crop.height / crop.width) : null);
+
+defineCase('recording', 'A recording with audio from start to stop: the calls refused meanwhile, a still taken meanwhile, and the file as it plays (REC-E01, REC-E08)', async (t) => {
+  const unusable = await microphoneAs(true);
+  if (unusable !== null) {
+    t.skip({ id: 'audio', title: 'A recording with audio needs the microphone permission', reason: unusable });
+    return;
+  }
+  await drainRecording();
+  await t.start({ position: 'rear', toBack: false, disableExifHeaderStripping: true });
+  const ledger = recordingLedger(t);
+  const box = await measurePreview('recording-rect');
+  const shot = lastShot;
+  const idle = boundLine();
+  const aspect = box ? box.width / box.height : null;
+
+  const nothing = await ledger.stop();
+  t.check({
+    id: 'stop-with-nothing',
+    title: `stopRecordVideo() with a preview running and nothing recorded rejects "${REC.NOTHING}"`,
+    pass: rejectedWith(nothing.record, REC.NOTHING),
+    actual: brief(nothing.record),
+  });
+
+  // The legacy fields of the record options are accepted and used for nothing.
+  const started = await ledger.start({ position: 'front', width: 320, height: 240 });
+  const startedAt = Date.now();
+  const atStart = ledger.story();
+  const recording = atStart.recordings.at(-1) ?? null;
+  const set = recording?.set.at(-1) ?? {};
+  const recordingBound = boundFor(ledger.mark, 'RECORDING');
+  t.check({
+    id: 'start',
+    title: 'startRecordVideo() resolves without a payload, after the recorder reported its Start: the states PREPARING, STARTING, RECORDING in that order, one Start event',
+    pass: started.outcome === 'resolved' && (started.result === undefined || started.result === null || sameJson(started.result, {})) && sameJson(recording?.states, ['PREPARING', 'STARTING', 'RECORDING']) && recording.startEvents === 1 && recording.startResolved === 1,
+    actual: started.error ?? { result: started.result ?? null, ms: started.durationMs, states: recording?.states, startEvents: recording?.startEvents },
+  });
+  t.check({
+    id: 'audio-requested',
+    title: 'The recording was started with audio: the preview was not started with disableAudio and the microphone is granted',
+    pass: recording?.audio === true,
+    actual: { audio: recording?.audio ?? null, microphone: describeMicrophone(microphone().state()) },
+  });
+  const videoSize = size(set.video);
+  const videoCrop = rect(set.videoCrop);
+  t.check({
+    id: 'set',
+    title: 'What was bound for the recording is logged: the use-case set (R0 with a still stream, or R1 without), the video stream and its crop, and a quality the camera offers - none of them asked for by the caller; the crop as displayed has the shape of the rectangle within 1 %',
+    pass:
+      ['R0', 'R1'].includes(set.configuration) &&
+      !!videoSize &&
+      !!videoCrop &&
+      !!set.quality &&
+      (set.qualitiesOffered ?? '').split(',').some((offered) => offered.startsWith(`${set.quality}:`)) &&
+      set.R === idle.R &&
+      !!size(set.R) &&
+      within(displayedAspect(videoCrop, Number(set.videoRotationDegrees)), size(set.R).width / size(set.R).height, 0.01),
+    actual: set,
+  });
+  t.check({
+    id: 'lens-and-size-ignored',
+    title: 'position, width and height of the record options change nothing: the lens in use (rear) records, in the rectangle of the preview',
+    pass: recordingBound.lens === 'rear' && recordingBound.R === idle.R && logSince(ledger.mark, /session created /).length === 0,
+    actual: { lens: recordingBound.lens, R: recordingBound.R, idleR: idle.R },
+  });
+  measurements.recordingSet = { ...set, lens: recordingBound.lens, sensor: recordingBound.sensor };
+  // What the preview shows while it records: the picture the file and a still taken now are compared with.
+  await measurePreview('recording-rect-while-recording');
+  const recordingShot = lastShot;
+  judgeField(t, 'same-field', 'full-screen rectangle', idle, set, shot, recordingShot);
+
+  const second = await ledger.start({});
+  const flip = await harness.call('flip');
+  const sample = await harness.call('captureSample', { quality: 85 });
+  t.check({
+    id: 'refused-meanwhile',
+    title: `While it records: a second startRecordVideo() rejects "${REC.ALREADY}", flip() rejects "${REC.FLIP}" and captureSample() rejects "${REC.SAMPLE}"; the recording goes on`,
+    pass: rejectedWith(second, REC.ALREADY) && rejectedWith(flip, REC.FLIP) && rejectedWith(sample, REC.SAMPLE) && ledger.story().recordings.at(-1)?.ended.length === 0,
+    actual: { secondStart: brief(second), flip: brief(flip), captureSample: brief(sample) },
+  });
+
+  const generations = generationsSince(ledger.mark);
+  if (set.configuration === 'R0') {
+    const still = await t.call('still-meanwhile', 'capture', {});
+    const pixels = still.image ? still.image.encodedWidth * still.image.encodedHeight : null;
+    t.check({
+      id: 'still-meanwhile',
+      title: `capture() while it records resolves a JPEG from the still stream that is bound: fewer than ${DEFAULT_PIXEL_BUDGET} pixels, the shape of the rectangle within 1 %, and no generation is opened for it`,
+      pass: still.record.outcome === 'resolved' && still.image?.format === 'jpeg' && pixels < DEFAULT_PIXEL_BUDGET && within(aspectOf(still.image), aspect, 0.01) && generationsSince(ledger.mark) === generations,
+      actual: still.record.error ?? { encoded: [still.image?.encodedWidth, still.image?.encodedHeight], displayed: [still.image?.displayWidth, still.image?.displayHeight], stream: captureLine().stream },
+    });
+    await landmarks(t, 'still-meanwhile', still, { front: false, exifPreserving: true, shot: recordingShot, bound: recordingBound });
+    const large = await t.call('large-meanwhile', 'capture', { width: 4000, height: 3000 });
+    const crop = rect(recordingBound.stillCrop);
+    t.check({
+      id: 'large-meanwhile',
+      title: 'capture({ width: 4000, height: 3000 }) while it records resolves from the same stream: nothing is rebound, nothing is scaled up beyond the crop of that stream, and the recording goes on',
+      pass:
+        large.record.outcome === 'resolved' &&
+        !!crop &&
+        large.image.encodedWidth * large.image.encodedHeight <= crop.width * crop.height &&
+        generationsSince(ledger.mark) === generations &&
+        ledger.story().recordings.at(-1)?.ended.length === 0,
+      actual: large.record.error ?? { encoded: [large.image?.encodedWidth, large.image?.encodedHeight], cropOfTheStillStream: crop && [crop.width, crop.height], generationsOpened: generationsSince(ledger.mark) - generations },
+    });
+  } else {
+    const refused = await harness.call('capture', {});
+    t.check({
+      id: 'still-meanwhile-unavailable',
+      title: `This camera records without a still stream (R1): capture() while it records rejects "${REC.NO_STILL}", and the recording goes on`,
+      pass: rejectedWith(refused, REC.NO_STILL) && ledger.story().recordings.at(-1)?.ended.length === 0,
+      actual: brief(refused),
+    });
+    t.note('a still during a recording is not available on this device: the camera did not take Preview + VideoCapture + ImageCapture (a device capability, not a failure)');
+  }
+
+  await sleep(Math.max(0, 3000 - (Date.now() - startedAt)));
+  const stopAt = Date.now();
+  const stopped = await ledger.stop();
+  const elapsed = (stopAt - startedAt) / 1000;
+  t.check({
+    id: 'stop',
+    title: 'stopRecordVideo() resolves { videoFilePath } and nothing else',
+    pass: stopped.record.outcome === 'resolved' && sameJson(Object.keys(stopped.record.result ?? {}), ['videoFilePath']) && typeof stopped.record.result.videoFilePath === 'string',
+    actual: stopped.record.error ?? stopped.record.result,
+  });
+  // What Camera1 served and an app relies on: a picture asked for as soon as the stop has resolved.
+  const atOnce = await t.call('still-at-once', 'capture', {});
+  t.check({
+    id: 'capture-at-once',
+    title: 'A capture() made as soon as stopRecordVideo() has resolved is served: the stop call is answered when the idle preview is back (Camera1 served it; case R of the baseline run)',
+    pass: atOnce.record.outcome === 'resolved' && within(aspectOf(atOnce.image), aspect, 0.01),
+    actual: atOnce.record.error ?? [atOnce.image?.displayWidth, atOnce.image?.displayHeight],
+  });
+  const readyAfterMs = await awaitReady(5000);
+  const again = await ledger.stop();
+  t.check({
+    id: 'stop-twice',
+    title: `A second stopRecordVideo() rejects "${REC.NOTHING}"`,
+    pass: rejectedWith(again.record, REC.NOTHING),
+    actual: brief(again.record),
+  });
+  const restored = boundFor(ledger.mark, 'RECORDING_END');
+  t.check({
+    id: 'idle-restored',
+    title: 'After the stop the idle use cases are bound again without a new preview: the same set, still stream and analysis stream as before the recording, and isCameraStarted() is true again within 5 s',
+    pass: readyAfterMs !== null && restored.configuration === idle.configuration && restored.still === idle.still && restored.analysis === idle.analysis && restored.R === idle.R && logSince(ledger.mark, /session created /).length === 0,
+    actual: { readyAfterMs, before: { configuration: idle.configuration, still: idle.still, analysis: idle.analysis }, after: { configuration: restored.configuration, still: restored.still, analysis: restored.analysis } },
+  });
+  measurements.recordingIdleReadyAfterStopMs = readyAfterMs;
+  t.note(`stopRecordVideo() is answered when the idle use cases show frames again; after the picture that followed it at once, isCameraStarted() was true within ${readyAfterMs} ms`);
+
+  const sampleAfter = await t.call('sample-after', 'captureSample', { quality: 85 });
+  const stillAfter = await t.call('still-after', 'capture', {});
+  t.check({
+    id: 'usable-after',
+    title: 'After the recording captureSample() and capture() resolve pictures of the rectangle again',
+    pass: sampleAfter.record.outcome === 'resolved' && stillAfter.record.outcome === 'resolved' && within(aspectOf(sampleAfter.image), aspect, 0.01) && within(aspectOf(stillAfter.image), aspect, 0.01),
+    actual: { sample: sampleAfter.record.error ?? [sampleAfter.image?.displayWidth, sampleAfter.image?.displayHeight], still: stillAfter.record.error ?? [stillAfter.image?.displayWidth, stillAfter.image?.displayHeight] },
+  });
+  await landmarks(t, 'still-after', stillAfter, { front: false, exifPreserving: true, shot, bound: idle });
+
+  await judgeRecording(t, 'file', stopped.path, { audio: true, seconds: [Math.max(0.5, elapsed - 0.5), elapsed + 0.5], aspect, shot: recordingShot, bound: recordingBound, video: set.video });
+  const story = ledger.settled();
+  const end = describeEnd(story.recordings.at(-1));
+  t.check({
+    id: 'ended-once',
+    title: 'One recording was made: it ended in FINALIZING with ERROR_NONE and the file the stop resolved, kept for nobody, and the idle use cases were bound once',
+    pass: story.recordings.length === 1 && end.endedIn === 'FINALIZING' && end.finalize === 'ERROR_NONE' && end.file === fileNameOf(stopped.path) && end.retained === false && story.idleRestores === 1,
+    actual: { recordings: story.recordings.length, ...end, idleRestores: story.idleRestores },
+  });
+  await t.stop();
+});
+
+defineCase('recording-silent', 'disableAudio: a recording without an audio track and without a word about the microphone, on the front camera with withFlash (REC-E07)', async (t) => {
+  // Without the permission, where that can be arranged: a recording that asked for it would show.
+  const manager = microphone();
+  const withdrawn = manager.usable ? await microphoneAs(false) : manager.reason;
+  if (withdrawn !== null) {
+    t.note(`the microphone permission was left as it is (${describeMicrophone(manager.state())}): ${withdrawn}`);
+  }
+  await drainRecording();
+  const before = manager.state();
+  await t.start({ position: 'front', toBack: false, disableAudio: true, disableExifHeaderStripping: true });
+  const ledger = recordingLedger(t);
+  const box = await measurePreview('recording-silent-rect');
+  const shot = lastShot;
+  const idle = boundLine();
+  const flashUnit = fields(lastLine(/ flash bound g\d+ /)).flashUnit;
+
+  const started = await ledger.start({ withFlash: true });
+  const startedAt = Date.now();
+  const focus = windowFocus();
+  const recording = ledger.story().recordings.at(-1) ?? null;
+  t.check({
+    id: 'no-request',
+    title: 'startRecordVideo() of a preview started with disableAudio resolves without asking for the microphone: no permission dialog, no wait for an answer, the permission as it was',
+    pass: started.outcome === 'resolved' && recording?.audio === false && !recording.states.includes('AWAITING_PERMISSION') && !isPermissionDialog(focus) && sameJson(manager.state(), before),
+    actual: started.error ?? { audio: recording?.audio, states: recording?.states, focus, microphone: describeMicrophone(manager.state()) },
+  });
+  await measurePreview('recording-silent-rect-while-recording');
+  const recordingShot = lastShot;
+  const recordingBound = boundFor(ledger.mark, 'RECORDING');
+  judgeField(t, 'same-field', 'full-screen rectangle, front camera', idle, recording?.set.at(-1) ?? {}, shot, recordingShot);
+  await sleep(Math.max(0, 2000 - (Date.now() - startedAt)));
+  const stopAt = Date.now();
+  const stopped = await ledger.stop();
+  const elapsed = (stopAt - startedAt) / 1000;
+  await awaitReady(5000);
+  await judgeRecording(t, 'file', stopped.path, { audio: false, seconds: [Math.max(0.5, elapsed - 0.5), elapsed + 0.5], aspect: box ? box.width / box.height : null, shot: recordingShot, bound: recordingBound, video: recording?.set.at(-1)?.video ?? null, front: true });
+
+  const story = ledger.settled();
+  judgeLight(t, 'with-flash', 'front', flashUnit, story.recordings.at(-1)?.light ?? []);
+  const end = describeEnd(story.recordings.at(-1));
+  t.check({
+    id: 'audio-state',
+    title: 'The recorder reports that audio was disabled for this recording (AudioStats state 1), not that a source failed or was silenced',
+    pass: end.finalize === 'ERROR_NONE' && end.audioState === 1,
+    actual: end,
+  });
+  await t.stop();
+});
+
+defineCase('recording-limit', 'maxDuration 1500: the recording ends by itself, the preview works meanwhile, and the file is collected later, once (REC-E02, REC-E10)', async (t) => {
+  const audio = await audioWherePossible(t);
+  await drainRecording();
+  await t.start({ position: 'rear', toBack: false, disableAudio: !audio, disableExifHeaderStripping: true });
+  const ledger = recordingLedger(t);
+  const box = await measurePreview('recording-limit-rect');
+  const shot = lastShot;
+  const idle = boundLine();
+  const aspect = box ? box.width / box.height : null;
+  const filesBefore = videoFiles();
+  const flashUnit = fields(lastLine(/ flash bound g\d+ /)).flashUnit;
+
+  const started = await ledger.start({ maxDuration: 1500, withFlash: true });
+  const startedAt = Date.now();
+  const endLine = await awaitLog(ledger.mark, /recording #\d+ ended in /, 8000);
+  const endedAfterMs = Date.now() - startedAt;
+  const ended = ledger.story();
+  const end = describeEnd(ended.recordings.at(-1));
+  t.check({
+    id: 'ends-by-itself',
+    title: 'A recording started with maxDuration 1500 ends by itself: the recorder finalises it with ERROR_DURATION_LIMIT_REACHED while RECORDING, nobody asked for a stop, and its file is kept for the next stopRecordVideo()',
+    pass: started.outcome === 'resolved' && endLine !== null && end.endedIn === 'RECORDING' && end.finalize === 'ERROR_DURATION_LIMIT_REACHED' && end.retained === true && end.file !== null && ended.recordings.at(-1).stopRequested.length === 0 && ledger.calls.stops.length === 0,
+    actual: started.error ?? { ...end, endedAfterMs, maxDurationMs: ended.recordings.at(-1)?.maxDurationMs },
+  });
+
+  // Before anything is collected, and without a new preview: the preview is ready and gives pictures.
+  const readyAfterMs = await awaitReady(5000);
+  const sample = await t.call('sample-before-collecting', 'captureSample', { quality: 85 });
+  const still = await t.call('still-before-collecting', 'capture', {});
+  const stillPixels = still.image ? still.image.encodedWidth * still.image.encodedHeight : null;
+  t.check({
+    id: 'preview-works-before-collecting',
+    title: 'With the recording ended and not collected, and no stop() or start() in between: isCameraStarted() is true, captureSample() and capture() resolve pictures of the rectangle (within 1 %), the still under the default budget',
+    pass:
+      readyAfterMs !== null &&
+      sample.record.outcome === 'resolved' &&
+      still.record.outcome === 'resolved' &&
+      within(aspectOf(sample.image), aspect, 0.01) &&
+      within(aspectOf(still.image), aspect, 0.01) &&
+      stillPixels < DEFAULT_PIXEL_BUDGET &&
+      logSince(ledger.mark, /session created /).length === 0 &&
+      ledger.calls.stops.length === 0,
+    actual: { readyAfterMs, sample: sample.record.error ?? [sample.image?.displayWidth, sample.image?.displayHeight], still: still.record.error ?? [still.image?.displayWidth, still.image?.displayHeight], stillPixels },
+  });
+  await landmarks(t, 'still-before-collecting', still, { front: false, exifPreserving: true, shot, bound: idle });
+  const restored = boundFor(ledger.mark, 'RECORDING_END');
+  t.check({
+    id: 'idle-restored',
+    title: 'The idle use cases were bound again when the recording ended by itself: the same set, still stream and analysis stream as before it',
+    pass: restored.configuration === idle.configuration && restored.still === idle.still && restored.analysis === idle.analysis,
+    actual: { before: { configuration: idle.configuration, still: idle.still, analysis: idle.analysis }, after: { configuration: restored.configuration, still: restored.still, analysis: restored.analysis } },
+  });
+
+  await sleep(Math.max(0, 4300 - (Date.now() - startedAt)));
+  const waitedMs = Date.now() - startedAt;
+  const collected = await ledger.stop();
+  const again = await ledger.stop();
+  t.check({
+    id: 'collected-later-once',
+    title: `stopRecordVideo() at least 4 s after the start resolves the kept file at once, and the next one rejects "${REC.NOTHING}"`,
+    pass: waitedMs >= 4000 && collected.record.outcome === 'resolved' && fileNameOf(collected.path) === end.file && collected.record.durationMs < 1000 && rejectedWith(again.record, REC.NOTHING),
+    actual: { waitedMs, first: collected.record.error ?? { path: collected.path, ms: collected.record.durationMs }, second: brief(again.record) },
+  });
+  // No frame is compared with the preview here: a screenshot of the preview does not fit into 1.5 s of recording.
+  await judgeRecording(t, 'file', collected.path, { audio, seconds: [1.0, 2.5], aspect });
+  const story = ledger.settled();
+  const created = videoFiles().filter((name) => !filesBefore.includes(name));
+  t.check({
+    id: 'one-file',
+    title: 'The recording left one file, the one that was collected, and it was collected through the kept outcome',
+    pass: sameJson(created, [fileNameOf(collected.path)]) && sameJson(story.collected, [`file ${end.file}`]) && story.recordings.length === 1,
+    actual: { created, collected: story.collected },
+  });
+  judgeLight(t, 'with-flash', 'rear', flashUnit, story.recordings.at(-1)?.light ?? []);
+  await t.stop();
+});
+
+defineCase('recording-preview-stop', 'stop() during a recording, then stopRecordVideo(): the file is kept; the calls without a preview; unique names (REC-E04)', async (t) => {
+  const audio = await audioWherePossible(t);
+  await drainRecording();
+  const ledger = recordingLedger(t);
+  const filesBefore = videoFiles();
+
+  const stopWithout = await ledger.stop();
+  const startWithout = await ledger.start({});
+  t.check({
+    id: 'without-a-preview',
+    title: `Without a preview, and nothing kept: startRecordVideo() and stopRecordVideo() both reject "${NOT_RUNNING}"`,
+    pass: rejectedWith(stopWithout.record, NOT_RUNNING) && rejectedWith(startWithout, NOT_RUNNING),
+    actual: { stopRecordVideo: brief(stopWithout.record), startRecordVideo: brief(startWithout) },
+  });
+
+  await t.start({ position: 'rear', ...FULL, disableAudio: !audio });
+  const laidOut = size(boundLine().R);
+  const aspect = laidOut ? laidOut.width / laidOut.height : null;
+  await ledger.start({});
+  await sleep(1500);
+  const first = await ledger.stop();
+  await awaitReady(5000);
+  const firstBytes = first.path ? device.readAppFile(appId, first.path) : null;
+
+  // stop() while it records, and the calls made at once: the recorder is still finalising.
+  const second = await ledger.start({});
+  const secondAt = Date.now();
+  await sleep(1500);
+  const previewStop = await harness.call('stop');
+  const stoppedAfter = (Date.now() - secondAt) / 1000;
+  const running = await harness.call('isCameraStarted');
+  const atOnce = await ledger.start({});
+  const collected = await ledger.stop();
+  const afterSecond = ledger.story();
+  const secondEnd = describeEnd(afterSecond.recordings.at(-1));
+  t.check({
+    id: 'kept-across-stop',
+    title: `stop() while it records resolves at once and ends the recording: the recorder is asked to stop before the preview is taken down, and stop() does not wait for it. A startRecordVideo() made at once is turned away ("${REC.ALREADY}" while the recorder finalises, "${NOT_RUNNING}" when it has), and stopRecordVideo() resolves the file`,
+    pass:
+      second.outcome === 'resolved' &&
+      previewStop.outcome === 'resolved' &&
+      running.result?.value === false &&
+      sameJson(afterSecond.recordings.at(-1)?.stopRequested, ['stop']) &&
+      (rejectedWith(atOnce, REC.ALREADY) || rejectedWith(atOnce, NOT_RUNNING)) &&
+      collected.record.outcome === 'resolved' &&
+      fileNameOf(collected.path) === secondEnd.file,
+    actual: { stop: brief(previewStop), stopMs: previewStop.durationMs, isCameraStarted: running.result?.value, stopRequested: afterSecond.recordings.at(-1)?.stopRequested, startAtOnce: brief(atOnce), stopRecordVideo: collected.record.error ?? collected.path, ...secondEnd },
+  });
+  await judgeRecording(t, 'file-after-preview-stop', collected.path, { audio, seconds: [Math.max(0.5, stoppedAfter - 0.7), stoppedAfter + 0.7], aspect });
+
+  // The same with nobody waiting: the outcome is kept, a start that is turned away does not cost
+  // it, and it is collected with no preview running.
+  await t.start({ position: 'rear', ...FULL, disableAudio: !audio });
+  const third = await ledger.start({});
+  await sleep(1500);
+  const endMark = logMark();
+  await harness.call('stop');
+  const endLine = await awaitLog(endMark, /recording #\d+ ended in /, 8000);
+  const competing = await ledger.start({});
+  const kept = await ledger.stop();
+  const nothingLeft = await ledger.stop();
+  const afterThird = ledger.story();
+  const thirdEnd = describeEnd(afterThird.recordings.at(-1));
+  t.check({
+    id: 'kept-without-a-preview',
+    title: `A recording that ended at stop() with nobody waiting is kept: with no preview a startRecordVideo() rejects "${NOT_RUNNING}" and costs nothing, stopRecordVideo() resolves the kept file, and the next one rejects "${NOT_RUNNING}"`,
+    pass:
+      third.outcome === 'resolved' &&
+      endLine !== null &&
+      thirdEnd.retained === true &&
+      rejectedWith(competing, NOT_RUNNING) &&
+      kept.record.outcome === 'resolved' &&
+      fileNameOf(kept.path) === thirdEnd.file &&
+      afterThird.collected.includes(`file ${thirdEnd.file}`) &&
+      rejectedWith(nothingLeft.record, NOT_RUNNING),
+    actual: { ...thirdEnd, competingStart: brief(competing), stopRecordVideo: kept.record.error ?? kept.path, collected: afterThird.collected, next: brief(nothingLeft.record) },
+  });
+
+  // A new preview at once takes a picture: nothing of the recordings is in its way.
+  await t.start({ position: 'rear', ...FULL, disableAudio: !audio });
+  const stillAfter = await t.call('still-after', 'capture', {});
+  const names = [first.path, collected.path, kept.path].map(fileNameOf);
+  const firstNow = first.path ? device.readAppFile(appId, first.path) : null;
+  t.check({
+    id: 'unique-and-untouched',
+    title: 'Three recordings gave three files with three names, none of them a name that existed before; the first file handed out is byte for byte what it was; a preview started at once takes a picture',
+    pass:
+      names.every((name) => name !== null && !filesBefore.includes(name)) &&
+      new Set(names).size === 3 &&
+      !!firstBytes &&
+      !!firstNow &&
+      sha256(firstBytes) === sha256(firstNow) &&
+      stillAfter.record.outcome === 'resolved',
+    actual: { names, existedBefore: filesBefore, firstFile: firstBytes && { bytes: firstBytes.length, sha256Before: sha256(firstBytes), sha256After: firstNow && sha256(firstNow) }, stillAfter: brief(stillAfter.record) },
+  });
+  ledger.settled();
+  await t.stop();
+});
+
+defineCase('recording-home', 'HOME during a recording: it ends there, the preview comes back by itself, and stopRecordVideo() then gives the file (REC-E03)', async (t) => {
+  const audio = await audioWherePossible(t);
+  await drainRecording();
+  await t.start({ position: 'rear', ...FULL, disableAudio: !audio });
+  const ledger = recordingLedger(t);
+  const laidOut = size(boundLine().R);
+  const started = await ledger.start({});
+  const startedAt = Date.now();
+  await sleep(1800);
+  const leftAfter = (Date.now() - startedAt) / 1000;
+  const back = await leaveAndReturn();
+  const away = ledger.story();
+  const end = describeEnd(away.recordings.at(-1));
+  t.check({
+    id: 'ended-at-the-pause',
+    title: 'The pause asks the recorder to stop, and does not wait for it; the recording ends with its file, kept for the next stopRecordVideo(); after the return the preview is ready again without a start()',
+    pass: started.outcome === 'resolved' && sameJson(away.recordings.at(-1)?.stopRequested, ['pause']) && end.file !== null && end.retained === true && back && logSince(ledger.mark, /session created /).length === 0,
+    actual: started.error ?? { stopRequested: away.recordings.at(-1)?.stopRequested, ...end, previewReadyAfterReturn: back },
+  });
+  const collected = await ledger.stop();
+  const again = await ledger.stop();
+  const still = await t.call('still-after', 'capture', {});
+  t.check({
+    id: 'collected-after-return',
+    title: `After the return stopRecordVideo() resolves the file, the next one rejects "${REC.NOTHING}", and capture() resolves`,
+    pass: collected.record.outcome === 'resolved' && fileNameOf(collected.path) === end.file && rejectedWith(again.record, REC.NOTHING) && still.record.outcome === 'resolved',
+    actual: { stopRecordVideo: collected.record.error ?? collected.path, next: brief(again.record), capture: brief(still.record) },
+  });
+  await judgeRecording(t, 'file', collected.path, { audio, seconds: [Math.max(0.5, leftAfter - 0.7), leftAfter + 1.2], aspect: laidOut ? laidOut.width / laidOut.height : null });
+  ledger.settled();
+  await t.stop();
+});
+
+defineCase('recording-rotation', 'The device is turned while it records: the recording keeps the geometry it started with, the preview stays, and the turn is applied when it ends (REC-E05, GEO-E02, D13)', async (t) => {
+  const audio = await audioWherePossible(t);
+  const variants = [
+    ['full', {}, 'the full-screen rectangle, whose shape changes with the turn'],
+    ['fixed', { x: 40, y: 60, width: 160, height: 284 }, 'a 160 x 284 rectangle, whose dimensions stay as they are: only the display rotation changes'],
+  ];
+  for (const [name, rectangle, what] of variants) {
+    await drainRecording();
+    await t.start({ position: 'rear', toBack: false, disableAudio: !audio, disableExifHeaderStripping: true, ...rectangle });
+    const ledger = recordingLedger(t);
+    try {
+      const box = await measurePreview(`recording-rotation-${name}-upright`);
+      const shot = lastShot;
+      const idle = boundLine();
+      const started = await ledger.start({});
+      const startedAt = Date.now();
+      const set = ledger.story().recordings.at(-1)?.set.at(-1) ?? {};
+      const generations = generationsSince(ledger.mark);
+      const recordingBound = boundFor(ledger.mark, 'RECORDING');
+      await measurePreview(`recording-rotation-${name}-upright-while-recording`);
+      const recordingShot = lastShot;
+      judgeField(t, `${name}/same-field`, `${name} (${what})`, idle, set, shot, recordingShot);
+
+      await rotateTo(1);
+      frame = frames[1];
+      const followed = logSince(ledger.mark, /the preview follows the display to rotation 1, the recording keeps 0/).length;
+      const refused = await harness.call('capture', {});
+      const turnedBox = await measurePreview(`recording-rotation-${name}-turned`);
+      const turnedContent = turnedBox ? frameContent(cropImage(lastShot.image, turnedBox)) : null;
+      const during = ledger.story().recordings.at(-1);
+      t.check({
+        id: `${name}/turned`,
+        title: `${name} (${what}): turned to landscape while it records - no generation is opened, the preview follows the display and still shows a picture, the recording goes on, and capture() rejects "${REC.GEOMETRY}"`,
+        pass: started.outcome === 'resolved' && displayRotation() === 1 && generationsSince(ledger.mark) === generations && followed === 1 && rejectedWith(refused, REC.GEOMETRY) && during?.ended.length === 0 && turnedContent?.isPicture === true,
+        actual: started.error ?? { displayRotation: displayRotation(), generationsOpened: generationsSince(ledger.mark) - generations, previewFollowed: followed, capture: brief(refused), recordingEnded: during?.ended.length, previewColours: turnedContent?.distinct ?? null, previewOnScreen: turnedBox && [turnedBox.width, turnedBox.height] },
+      });
+
+      await rotateTo(0);
+      frame = frames[0];
+      if (set.configuration === 'R0') {
+        const upright = await t.call(`${name}-still-turned-back`, 'capture', {});
+        t.check({
+          id: `${name}/turned-back`,
+          title: `${name}: turned back while it still records, the geometry is the recording's again and capture() resolves a picture of the rectangle; still no generation was opened`,
+          pass: upright.record.outcome === 'resolved' && within(aspectOf(upright.image), box.width / box.height, 0.01) && generationsSince(ledger.mark) === generations,
+          actual: upright.record.error ?? { displayed: [upright.image?.displayWidth, upright.image?.displayHeight], generationsOpened: generationsSince(ledger.mark) - generations },
+        });
+      }
+
+      await rotateTo(1);
+      frame = frames[1];
+      await sleep(Math.max(0, 2500 - (Date.now() - startedAt)));
+      const stopAt = Date.now();
+      const stopped = await ledger.stop();
+      const elapsed = (stopAt - startedAt) / 1000;
+      const readyAfterMs = await awaitReady(6000);
+      const restored = boundFor(ledger.mark, 'RECORDING_END');
+      const restoredR = size(restored.R);
+      const stillTurned = await t.call(`${name}-still-after-turned`, 'capture', {});
+      const sampleTurned = await t.call(`${name}-sample-after-turned`, 'captureSample', { quality: 85 });
+      t.check({
+        id: `${name}/applied-at-the-end`,
+        title: `${name}: stopped while turned - one idle generation is opened, for the display as it is now (view port rotation 1), and capture() and captureSample() resolve pictures of the rectangle as it is now, within 1 %`,
+        pass:
+          stopped.record.outcome === 'resolved' &&
+          readyAfterMs !== null &&
+          generationsSince(ledger.mark) === generations + 1 &&
+          restored.viewPortRotation === '1' &&
+          !!restoredR &&
+          stillTurned.record.outcome === 'resolved' &&
+          sampleTurned.record.outcome === 'resolved' &&
+          within(aspectOf(stillTurned.image), restoredR.width / restoredR.height, 0.01) &&
+          within(aspectOf(sampleTurned.image), restoredR.width / restoredR.height, 0.01),
+        actual: stopped.record.error ?? { readyAfterMs, generationsOpened: generationsSince(ledger.mark) - generations, viewPortRotation: restored.viewPortRotation, R: restored.R, still: stillTurned.record.error ?? [stillTurned.image?.displayWidth, stillTurned.image?.displayHeight], sample: sampleTurned.record.error ?? [sampleTurned.image?.displayWidth, sampleTurned.image?.displayHeight] },
+      });
+
+      await rotateTo(0);
+      frame = frames[0];
+      await awaitReady(6000);
+      const stillAfter = await t.call(`${name}-still-after`, 'capture', {});
+      t.check({
+        id: `${name}/upright-again`,
+        title: `${name}: turned back with nothing recording, the view port follows as it always did and capture() resolves a picture of the upright rectangle`,
+        pass: stillAfter.record.outcome === 'resolved' && within(aspectOf(stillAfter.image), box.width / box.height, 0.01) && boundLine().viewPortRotation === '0',
+        actual: stillAfter.record.error ?? { displayed: [stillAfter.image?.displayWidth, stillAfter.image?.displayHeight], viewPortRotation: boundLine().viewPortRotation },
+      });
+      // The file: the shape and the picture of the preview at the moment the recording started.
+      await judgeRecording(t, `${name}/file`, stopped.path, { audio, seconds: [Math.max(0.5, elapsed - 0.6), elapsed + 0.6], aspect: box.width / box.height, shot: recordingShot, bound: recordingBound, video: set.video, origin: { x: rectangle.x ?? 0, y: rectangle.y ?? 0 } });
+      ledger.settled(`${name}/settled-once`);
+    } finally {
+      frame = frames[0];
+      device.tryShell('settings put system user_rotation 0');
+    }
+    await t.stop();
+    await sleep(800);
+  }
+});
+
+defineCase('recording-square', 'A square rectangle, whose idle streams may have another shape than the video stream: what the preview, a still and the file show (P2)', async (t) => {
+  const audio = await audioWherePossible(t);
+  await drainRecording();
+  const rectangle = { x: 40, y: 120, width: 200, height: 200 };
+  await t.start({ position: 'rear', toBack: false, disableAudio: !audio, disableExifHeaderStripping: true, ...rectangle });
+  const ledger = recordingLedger(t);
+  const box = await measurePreview('recording-square-rect');
+  const shot = lastShot;
+  const idle = boundLine();
+  const started = await ledger.start({});
+  const startedAt = Date.now();
+  const set = ledger.story().recordings.at(-1)?.set.at(-1) ?? {};
+  const recordingBound = boundFor(ledger.mark, 'RECORDING');
+  await measurePreview('recording-square-rect-while-recording');
+  const recordingShot = lastShot;
+  t.check({
+    id: 'start',
+    title: 'A recording starts in a square rectangle: the video crop as displayed is square within 1 %',
+    pass: started.outcome === 'resolved' && within(displayedAspect(rect(set.videoCrop), Number(set.videoRotationDegrees)), 1, 0.01),
+    actual: started.error ?? set,
+  });
+  judgeField(t, 'same-field', 'square rectangle', idle, set, shot, recordingShot);
+  if (set.configuration === 'R0') {
+    const still = await t.call('still-meanwhile', 'capture', {});
+    t.check({
+      id: 'still-meanwhile',
+      title: 'capture() while it records resolves a square picture',
+      pass: still.record.outcome === 'resolved' && within(aspectOf(still.image), 1, 0.01),
+      actual: still.record.error ?? [still.image?.displayWidth, still.image?.displayHeight],
+    });
+    // The still and the preview are compared whatever the video stream is: what is on screen while it records is what a picture taken then shows.
+    await landmarks(t, 'still-meanwhile', still, { front: false, exifPreserving: true, shot: recordingShot, bound: recordingBound, origin: rectangle });
+  }
+  await sleep(Math.max(0, 2500 - (Date.now() - startedAt)));
+  const stopAt = Date.now();
+  const stopped = await ledger.stop();
+  const elapsed = (stopAt - startedAt) / 1000;
+  const readyAfterMs = await awaitReady(5000);
+  const restored = boundFor(ledger.mark, 'RECORDING_END');
+  const stillAfter = await t.call('still-after', 'capture', {});
+  t.check({
+    id: 'idle-restored',
+    title: 'After the stop the idle use cases are bound as before the recording - the same set, preview, still and analysis streams - and capture() resolves a square picture that matches the preview as it was before the recording',
+    pass: readyAfterMs !== null && restored.configuration === idle.configuration && restored.preview === idle.preview && restored.still === idle.still && restored.analysis === idle.analysis && stillAfter.record.outcome === 'resolved' && within(aspectOf(stillAfter.image), 1, 0.01),
+    actual: { readyAfterMs, before: { preview: idle.preview, still: idle.still, analysis: idle.analysis }, after: { preview: restored.preview, still: restored.still, analysis: restored.analysis }, still: brief(stillAfter.record) },
+  });
+  await landmarks(t, 'still-after', stillAfter, { front: false, exifPreserving: true, shot, bound: idle, origin: rectangle });
+  await judgeRecording(t, 'file', stopped.path, { audio, seconds: [Math.max(0.5, elapsed - 0.5), elapsed + 0.5], aspect: box ? box.width / box.height : null, shot: recordingShot, bound: recordingBound, video: set.video, origin: rectangle });
+  ledger.settled();
+  await t.stop();
+});
+
+/** What the app's process holds: counted before and after a row of recordings. */
+function processResources() {
+  const pid = device.tryShell(`pidof ${appId}`).trim().split(/\s+/)[0] || null;
+  const names = pid ? device.tryShell(`run-as ${appId} sh -c 'for t in /proc/${pid}/task/*; do cat $t/comm; done'`).split('\n').map((line) => line.trim()).filter(Boolean) : [];
+  const links = pid ? device.tryShell(`run-as ${appId} ls -l /proc/${pid}/fd`).split('\n').filter((line) => line.includes(' -> ')) : [];
+  const camera = device.tryShell('dumpsys media.camera');
+  // The shared-memory regions of the process by the name their owner gave them: a descriptor of
+  // one says only "/dev/ashmem", the mapping says whose it is.
+  const regions = pid ? device.tryShell(`run-as ${appId} cat /proc/${pid}/maps`).split('\n').map((line) => /\/dev\/ashmem\/(\S+)/.exec(line)?.[1]).filter(Boolean) : [];
+  // What each descriptor is, with its numbers taken out, so that two snapshots can be compared kind by kind.
+  const tally = (values) => values.reduce((kinds, value) => ({ ...kinds, [value]: (kinds[value] ?? 0) + 1 }), {});
+  return {
+    pid,
+    threadKinds: tally(names.map((name) => name.replace(/(binder:)[0-9]+_[0-9A-F]+/i, '$1#_#').replace(/[0-9]+/g, '#'))),
+    sharedMemoryRegions: tally(regions.map((name) => name.replace(/[0-9]+/g, '#'))),
+    descriptorKinds: tally(links.map((line) => line.slice(line.indexOf(' -> ') + 4).trim().replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g, '<uuid>').replace(/[0-9]+/g, '#'))),
+    threads: names.length > 0 ? names.length : null,
+    codecThreads: names.length > 0 ? names.filter(isEncoderThread).length : null,
+    binderThreads: names.length > 0 ? names.filter(isBinderThread).length : null,
+    fileDescriptors: links.length > 0 ? links.length : null,
+    syncFiles: links.length > 0 ? links.filter((line) => line.includes('sync_file')).length : null,
+    sharedMemoryDescriptors: links.length > 0 ? links.filter((line) => line.includes('/dev/ashmem')).length : null,
+    hostPipes: links.length > 0 ? links.filter((line) => line.includes('/dev/goldfish_pipe')).length : null,
+    messageQueueRegions: links.length > 0 ? regions.filter((name) => name === 'MessageQueue').length : null,
+    otherSharedMemoryRegions: links.length > 0 ? regions.filter((name) => name !== 'MessageQueue').length : null,
+    cameraClients: (camera.match(new RegExp(`Client Package Name: ${appId.replace(/\./g, '\\.')}`, 'g')) ?? []).length,
+    ...memory(),
+  };
+}
+
+defineCase('recording-cycles', 'Ten recordings in a row after two to warm up: ten playable files, and no growth in threads, file descriptors or camera clients (REC-E09)', async (t) => {
+  const audio = await audioWherePossible(t);
+  await drainRecording();
+  await t.start({ position: 'rear', ...FULL, disableAudio: !audio });
+  const ledger = recordingLedger(t);
+  const laidOut = size(boundLine().R);
+  const aspect = laidOut ? laidOut.width / laidOut.height : null;
+  const rows = [];
+  const pid = processResources().pid;
+  // What the process holds before each recording, so that a recorder that stays can be traced to its recording.
+  const beforeEach = [];
+  let warm = null;
+  let last = null;
+  for (let cycle = 1; cycle <= 12; cycle++) {
+    beforeEach.push(cycle === 3 ? warm : processResources());
+    const started = await ledger.start({});
+    await sleep(1200);
+    const stopped = await ledger.stop();
+    const readyAfterMs = await awaitReady(6000);
+    let details = null;
+    if (stopped.path) {
+      const bytes = device.readAppFile(appId, stopped.path);
+      details = bytes.length > 0 ? describeMp4(bytes) : null;
+    }
+    const video = details?.video[0] ?? null;
+    rows.push({
+      cycle,
+      start: brief(started),
+      stop: stopped.record.error ?? fileNameOf(stopped.path),
+      readyAfterMs,
+      seconds: video?.durationSeconds ?? null,
+      samples: video?.samples ?? null,
+      audioTracks: details?.audio.length ?? null,
+      good: started.outcome === 'resolved' && stopped.record.outcome === 'resolved' && readyAfterMs !== null && !!video && video.samples >= 5 && video.durationSeconds >= 0.7 && video.durationSeconds <= 3 && within(video.displayWidth / video.displayHeight, aspect, 0.02) && details.audio.length === (audio ? 1 : 0),
+    });
+    last = stopped.path;
+    if (cycle === 2) {
+      await sleep(1500);
+      warm = processResources();
+    }
+  }
+  // The last recorder is given time to be released before anything is counted; it is not waited for without a bound.
+  const made = () => recorderReleases(recorderLog()).filter((entry) => entry.pid === pid).slice(-12);
+  for (let waited = 0; waited < 6000 && made().some((entry) => entry.released === null); waited += 500) {
+    await sleep(500);
+  }
+  await sleep(1500);
+  const end = processResources();
+  const releases = made();
+  const counted = rows.slice(2);
+  const names = counted.map((row) => row.stop);
+  t.check({
+    id: 'ten-files',
+    title: 'Each of the ten recordings started, stopped with a file of its own name, left the preview ready again, and its file has a video track of 0.7 to 3 s with samples, the shape of the rectangle, and the audio track that was asked for',
+    pass: counted.length === 10 && counted.every((row) => row.good) && new Set(names).size === 10,
+    actual: rows,
+  });
+  const growth = judgeResourceGrowth(warm, end, 10);
+  t.check({
+    id: 'no-growth',
+    title: "After the ten recordings the same process holds no more threads of its own than after the warm-up (4 allowed for pools that come and go; the system's binder pool is reported and stays a pool), fewer than one more file descriptor for each recording (at most 8), no more shared memory of its own (4 mappings allowed), and as many camera clients as before; what the platform's encoder leaves is counted in the next check",
+    pass: growth.own.pass,
+    actual: { growth: growth.own, afterWarmUp: warm, afterTen: end },
+  });
+  t.check({
+    id: 'encoder-threads',
+    title: "The platform's encoder leaves nothing in the process: no thread of an encoder node (C2OMXNode, C2NodeImpl), no sync_file descriptor, no shared memory of a message queue and no pipe to the emulator's host stays for a recording that has ended (what comes and goes: 4 descriptors of a kind, 12 mappings)",
+    pass: growth.encoder.kind === 'none',
+    actual: growth.encoder,
+  });
+  const release = judgeReleases(releases, beforeEach, end);
+  t.check({
+    id: 'recorders-released',
+    title: "CameraX logged for each of the twelve recorders that its video encoder can be released. A recorder for which it did not is listed as kept - the process still holds threads and descriptors it did not have before that recording - or as one whose release was not seen",
+    pass: releases.length === 12 && release.missing.length === 0,
+    actual: { recorders: releases.length, ...release },
+  });
+  if (release.missing.length > 0) {
+    // Finding P4 of stage 3C, whose cause is open: a failure, and not a known difference.
+    t.note(`P4: no release was seen for ${release.missing.map((entry) => `recording #${entry.recording} (finalised ${entry.finalized}, ${entry.state}: own threads ${entry.ownThreads}, own descriptors ${entry.ownFileDescriptors} since before it)`).join(', ')}`);
+  }
+  if (growth.encoder.kind === 'one-for-each-recording') {
+    // Known, and not the plugin's: reported under its own name, never as passed.
+    report.markChanged(`${t.id}/encoder-threads`, 'P1');
+    t.note(`P1: ${growth.encoder.threads} thread(s) of an encoder node, ${growth.encoder.syncFiles} sync_file descriptor(s), ${growth.encoder.sharedMemoryDescriptors} descriptor(s) of shared memory (${growth.encoder.messageQueueRegions} more mappings named MessageQueue) and ${growth.encoder.hostPipes} pipe(s) to the emulator's host stayed after ten recordings. A MediaCodec encoder that is reset, configured again with its persistent input surface and released without another start leaves them on this Android image - which is what CameraX's recorder does with its encoder when a recording has ended; a bare MediaCodec does the same without a camera (CodecThreadProbe in the stage 3C evidence). The plugin's own threads and descriptors are judged in ${t.id}/no-growth`);
+  }
+  measurements.recordingCycles = { afterWarmUp: warm, afterTen: end, growth, rows, releases, release, beforeEach };
+  const still = await t.call('still-after', 'capture', {});
+  const decoded = still.bytes ? await decodeJpeg(still.bytes) : null;
+  const crashes = device
+    .adbRaw(['logcat', '-d', '-v', 'time', '-s', 'AndroidRuntime:E', 'ActivityManager:E'])
+    .toString('utf8')
+    .split('\n')
+    .filter((line) => line.includes(appId) && /FATAL EXCEPTION|ANR in /.test(line));
+  t.check({
+    id: 'alive-after',
+    title: 'Afterwards capture() resolves a picture that is not one colour, and the device log holds no crash and no ANR of the app',
+    pass: still.record.outcome === 'resolved' && !!decoded && frameContent(decoded).isPicture && crashes.length === 0,
+    actual: { capture: brief(still.record), colours: decoded ? frameContent(decoded).distinct : null, crashes },
+  });
+  if (last) {
+    await judgeRecording(t, 'last-file', last, { audio, seconds: [0.7, 3], aspect });
+  }
+  ledger.settled();
+  await t.stop();
+});
+
+/**
+ * Withdraws the microphone permission so that the system will show its dialog; a skip with the
+ * reason where the dialog could not be shown, or where what an answer leaves on the permission -
+ * or what an earlier answer left, which has to be cleared first - could not be put back.
+ */
+async function dialogCanBeAnswered(t) {
+  const manager = microphone();
+  if (manager.usable && !manager.answerCanBeTakenBack) {
+    t.skip({
+      id: 'dialog',
+      title: 'The permission dialog is answered only where the answer can be taken back afterwards',
+      reason: `${manager.whyAnAnswerStays}; the request, the denial and the grant are checked on the images that have the command, and with seams by RecordingControllerTest (recU07) and CameraXRecordingTest (r06, r07)`,
+    });
+    return false;
+  }
+  const unusable = await microphoneAs(false, { forDialog: true });
+  if (unusable !== null) {
+    t.skip({ id: 'dialog', title: 'The permission dialog can be shown only where the microphone permission can be withdrawn', reason: unusable });
+    return false;
+  }
+  return true;
+}
+
+defineCase('recording-permission', 'The microphone permission, asked for by the plugin at the recording: denied, then granted, with calls made while the dialog is up (REC-E06)', async (t) => {
+  const manager = microphone();
+  if (!(await dialogCanBeAnswered(t))) {
+    return;
+  }
+  await drainRecording();
+  const filesBefore = videoFiles();
+  await t.start({ position: 'rear', ...FULL });
+  const ledger = recordingLedger(t);
+  const focusAtPreview = windowFocus();
+  t.check({
+    id: 'preview-without-microphone',
+    title: 'A preview starts with the camera permission alone: nothing is asked about the microphone when it starts',
+    pass: !isPermissionDialog(focusAtPreview) && manager.state().granted === false && (await awaitReady(3000)) !== null,
+    actual: { focus: focusAtPreview, microphone: describeMicrophone(manager.state()) },
+  });
+
+  // Denied.
+  await beginCall('denied', 'startRecordVideo', {});
+  const dialog = await awaitFocus(isPermissionDialog);
+  const waiting = ledger.story().recordings.at(-1);
+  const duplicate = ledger.add('starts', await plugin('startRecordVideo', {}, 5000));
+  const flip = await plugin('flip', {}, 5000);
+  const sample = await plugin('captureSample', { quality: 85 }, 5000);
+  t.check({
+    id: 'dialog',
+    title: `The first startRecordVideo() that records audio shows the system's permission dialog and waits (AWAITING_PERMISSION); while it is up a second startRecordVideo() rejects "${REC.ALREADY}", flip() rejects "${REC.FLIP}" and captureSample() rejects "${REC.SAMPLE}"`,
+    pass: isPermissionDialog(dialog) && sameJson(waiting?.states, ['AWAITING_PERMISSION']) && rejectedWith(duplicate, REC.ALREADY) && rejectedWith(flip, REC.FLIP) && rejectedWith(sample, REC.SAMPLE),
+    actual: { focus: dialog, states: waiting?.states, secondStart: brief(duplicate), flip: brief(flip), captureSample: brief(sample) },
+  });
+  const deniedButton = isPermissionDialog(dialog) ? device.tapByText(/^Don.t allow$/i) : null;
+  const denied = ledger.add('starts', await pendingCall('denied'));
+  await awaitFocus((focus) => !isPermissionDialog(focus));
+  const readyAfterDenial = await awaitReady(6000);
+  const stillAfterDenial = await t.call('still-after-denial', 'capture', {});
+  const stopAfterDenial = await ledger.stop();
+  t.check({
+    id: 'denied',
+    title: `"Don't allow": the start rejects "${REC.DENIED}"; the preview is ready again without a start(), capture() resolves, no file was made, and stopRecordVideo() rejects "${REC.NOTHING}"`,
+    pass:
+      deniedButton !== null &&
+      rejectedWith(denied, REC.DENIED) &&
+      readyAfterDenial !== null &&
+      stillAfterDenial.record.outcome === 'resolved' &&
+      sameJson(videoFiles(), filesBefore) &&
+      rejectedWith(stopAfterDenial.record, REC.NOTHING) &&
+      manager.state().granted === false &&
+      logSince(ledger.mark, /session created /).length === 0,
+    actual: { tapped: deniedButton, start: brief(denied), readyAfterMs: readyAfterDenial, capture: brief(stillAfterDenial.record), files: videoFiles(), stopRecordVideo: brief(stopAfterDenial.record), microphone: describeMicrophone(manager.state()) },
+  });
+
+  // Granted.
+  await beginCall('granted', 'startRecordVideo', {});
+  const secondDialog = await awaitFocus(isPermissionDialog);
+  const grantedButton = isPermissionDialog(secondDialog) ? device.tapByText(/^While using the app$/i) : null;
+  const granted = ledger.add('starts', await pendingCall('granted', 12_000));
+  const grantedAt = Date.now();
+  const recording = ledger.story().recordings.at(-1);
+  t.check({
+    id: 'granted',
+    title: '"While using the app": the same start goes on when the app is resumed and its preview is ready - AWAITING_PERMISSION, PREPARING, STARTING, RECORDING - and resolves, with audio',
+    pass: grantedButton !== null && granted.outcome === 'resolved' && sameJson(recording?.states, ['AWAITING_PERMISSION', 'PREPARING', 'STARTING', 'RECORDING']) && recording.audio === true && manager.state().granted === true,
+    actual: { focus: secondDialog, tapped: grantedButton, start: brief(granted), states: recording?.states, microphone: describeMicrophone(manager.state()) },
+  });
+  await sleep(1800);
+  const stopAt = Date.now();
+  const stopped = await ledger.stop();
+  await awaitReady(5000);
+  const laidOut = size(boundLine().R);
+  if (granted.outcome === 'resolved') {
+    const elapsed = (stopAt - grantedAt) / 1000;
+    await judgeRecording(t, 'file-after-grant', stopped.path, { audio: true, seconds: [Math.max(0.5, elapsed - 0.5), elapsed + 1.0], aspect: laidOut ? laidOut.width / laidOut.height : null });
+  }
+
+  // With the permission there is nothing to ask.
+  const third = await ledger.start({});
+  const focusAtThird = windowFocus();
+  const thirdStates = ledger.story().recordings.at(-1)?.states;
+  await sleep(1200);
+  const thirdStopped = await ledger.stop();
+  const permissions = await plugin('checkPermissions', {}, 5000);
+  t.check({
+    id: 'not-asked-again',
+    title: 'With the permission granted the next startRecordVideo() resolves without a dialog and without waiting for an answer, and records; the permissions the plugin itself declares and reports are still the camera alone',
+    pass: third.outcome === 'resolved' && !isPermissionDialog(focusAtThird) && sameJson(thirdStates, ['PREPARING', 'STARTING', 'RECORDING']) && thirdStopped.record.outcome === 'resolved' && permissions.outcome === 'resolved' && sameJson(Object.keys(permissions.value ?? {}), ['camera']),
+    actual: { start: brief(third), focus: focusAtThird, states: thirdStates, stop: thirdStopped.record.error ?? fileNameOf(thirdStopped.path), checkPermissions: permissions.value ?? permissions.error },
+  });
+  ledger.settled();
+  await t.stop();
+});
+
+defineCase('recording-permission-overlap', 'A start that is cancelled while its microphone request is on its way, and another start right behind it: the second one gets an answer of its own (REC-E06)', async (t) => {
+  // The page makes the three calls in one turn, before the dialog of the first start is there: the
+  // system has one permission dialog at a time and turns a second request away at once.
+  const starts = [
+    ['first', 'startRecordVideo', {}],
+    ['cancel', 'stopRecordVideo', {}],
+    ['second', 'startRecordVideo', {}],
+  ];
+  for (const [answer, title] of [
+    ['denied', 'The dialog of the cancelled start is answered "Don\'t allow": the second start is not rejected for it, the system asks again for the second one, and with "While using the app" that one records with audio'],
+    ['granted', 'The dialog of the cancelled start is answered "While using the app": the second start goes on without another dialog and records with audio'],
+  ]) {
+    if (!(await dialogCanBeAnswered(t))) {
+      return;
+    }
+    await drainRecording();
+    await t.start({ position: 'rear', ...FULL });
+    const ledger = recordingLedger(t);
+    await beginCalls(starts);
+    const firstDialog = await awaitFocus(isPermissionDialog);
+    const first = ledger.add('starts', await pendingCall('first'));
+    const cancel = ledger.add('stops', await pendingCall('cancel'));
+    const firstTap = isPermissionDialog(firstDialog) ? device.tapByText(answer === 'denied' ? /^Don.t allow$/i : /^While using the app$/i) : null;
+    let secondDialog = null;
+    let secondTap = null;
+    let whileAsked = null;
+    if (answer === 'denied') {
+      // The dialog of the second start replaces the one that was answered: what tells them apart is the log.
+      await awaitLog(ledger.mark, /recording #\d+ is not what the microphone was denied for/, 6000);
+      await sleep(800);
+      secondDialog = await awaitFocus(isPermissionDialog);
+      whileAsked = await page.evaluate(`window.__cphPending?.second?.outcome ?? null`);
+      secondTap = isPermissionDialog(secondDialog) ? device.tapByText(/^While using the app$/i) : null;
+    }
+    const second = ledger.add('starts', await pendingCall('second', 15_000));
+    const startedAt = Date.now();
+    const recordings = ledger.story().recordings;
+    const requests = ledger.lines(/recording #\d+ asks for the microphone/).length;
+    t.check({
+      id: answer,
+      title: `${title}. The first start rejects "${REC.CANCELLED}" and the stop "${REC.NOTHING}"`,
+      pass:
+        firstTap !== null &&
+        rejectedWith(first, REC.CANCELLED) &&
+        rejectedWith(cancel, REC.NOTHING) &&
+        second.outcome === 'resolved' &&
+        recordings.length === 2 &&
+        recordings.at(-1).audio === true &&
+        sameJson(recordings.at(-1).states, ['AWAITING_PERMISSION', 'PREPARING', 'STARTING', 'RECORDING']) &&
+        (answer === 'denied' ? whileAsked === 'pending' && secondTap !== null && requests === 2 : requests === 1),
+      actual: { firstDialog, firstTap, first: brief(first), cancel: brief(cancel), secondDialog, whileAsked, secondTap, second: brief(second), requests, states: recordings.map((recording) => recording.states), microphone: describeMicrophone(microphone().state()) },
+    });
+    await sleep(1500);
+    const stopAt = Date.now();
+    const stopped = await ledger.stop();
+    await awaitReady(5000);
+    if (second.outcome === 'resolved') {
+      const laidOut = size(boundLine().R);
+      const elapsed = (stopAt - startedAt) / 1000;
+      await judgeRecording(t, `file-${answer}`, stopped.path, { audio: true, seconds: [Math.max(0.5, elapsed - 0.5), elapsed + 1.0], aspect: laidOut ? laidOut.width / laidOut.height : null });
+    }
+    ledger.settled(`settled-once-${answer}`);
+    await t.stop();
+  }
+});
+
+defineCase('recording-lost-file', 'A video that was cut to nothing in the cache before it was collected: one rejection, and the next recording works (REC-E10)', async (t) => {
+  const audio = await audioWherePossible(t);
+  await drainRecording();
+  await t.start({ position: 'rear', ...FULL, disableAudio: !audio });
+  const ledger = recordingLedger(t);
+  const started = await ledger.start({ maxDuration: 1000 });
+  await awaitLog(ledger.mark, /recording #\d+ ended in \w+ .*\(retained\)/, 8000);
+  await awaitReady(5000);
+  const kept = describeEnd(ledger.story().recordings.at(-1));
+  const path = kept.file ? `cache/${kept.file}` : null;
+  const sizeOf = () => (path ? Number(device.tryShell(`run-as ${appId} stat -c %s ${path}`).trim() || NaN) : NaN);
+  const before = sizeOf();
+  if (path) {
+    // The system may do this, and more, to any file of a cache directory at any time.
+    device.tryShell(`run-as ${appId} sh -c ': > ${path}'`);
+  }
+  const after = sizeOf();
+  const collected = await ledger.stop();
+  const again = await ledger.stop();
+  t.check({
+    id: 'one-rejection',
+    title: `A recording that ended by itself is finished and kept; its file is emptied before it is collected: stopRecordVideo() rejects "${REC.NO_OUTPUT}" and resolves no path, and the next one rejects "${REC.NOTHING}"`,
+    pass: started.outcome === 'resolved' && kept.retained === true && kept.error === null && before > 0 && after === 0 && rejectedWith(collected.record, REC.NO_OUTPUT) && rejectedWith(again.record, REC.NOTHING),
+    actual: { start: brief(started), kept, bytesBefore: before, bytesAfter: after, stop: brief(collected.record), nextStop: brief(again.record) },
+  });
+  const next = await ledger.start({});
+  const startedAt = Date.now();
+  await sleep(1500);
+  const stopAt = Date.now();
+  const stopped = await ledger.stop();
+  await awaitReady(5000);
+  t.check({
+    id: 'next-recording',
+    title: 'The next recording starts and its stop resolves a file',
+    pass: next.outcome === 'resolved' && stopped.record.outcome === 'resolved',
+    actual: { start: brief(next), stop: stopped.record.error ?? fileNameOf(stopped.path) },
+  });
+  const laidOut = size(boundLine().R);
+  const elapsed = (stopAt - startedAt) / 1000;
+  await judgeRecording(t, 'next-file', stopped.path, { audio, seconds: [Math.max(0.5, elapsed - 0.5), elapsed + 0.5], aspect: laidOut ? laidOut.width / laidOut.height : null });
+  ledger.settled();
+  await t.stop();
+});
+
+defineCase('recording-undeclared', 'An app that does not declare RECORD_AUDIO: the preview works, a recording with audio is refused with the reason, a recording with disableAudio records', async (t) => {
+  const manager = microphone();
+  if (!manager.before.readable || manager.before.declared) {
+    t.skip({
+      id: 'variant',
+      title: 'This case is for the example app built without the RECORD_AUDIO permission in its manifest',
+      reason: manager.before.readable ? 'the installed app declares RECORD_AUDIO' : 'the declared permissions of the installed app could not be read',
+    });
+    return;
+  }
+  await drainRecording();
+  await t.start({ position: 'rear', ...FULL });
+  const ledger = recordingLedger(t);
+  const filesBefore = videoFiles();
+  const refused = await ledger.start({});
+  const focus = windowFocus();
+  const ready = await awaitReady(3000);
+  const still = await t.call('still-after-refusal', 'capture', {});
+  t.check({
+    id: 'refused-with-the-reason',
+    title: `The preview starts with the camera permission alone; startRecordVideo() rejects "${REC.UNDECLARED}" at once, without a dialog and without a file; the preview stays ready and capture() resolves`,
+    pass: rejectedWith(refused, REC.UNDECLARED) && !isPermissionDialog(focus) && ready !== null && still.record.outcome === 'resolved' && sameJson(videoFiles(), filesBefore),
+    actual: { start: brief(refused), focus, readyAfterMs: ready, capture: brief(still.record), files: videoFiles() },
+  });
+  await t.stop();
+
+  await t.start({ position: 'rear', ...FULL, disableAudio: true });
+  const laidOut = size(boundLine().R);
+  const started = await ledger.start({});
+  const startedAt = Date.now();
+  await sleep(1800);
+  const stopAt = Date.now();
+  const stopped = await ledger.stop();
+  await awaitReady(5000);
+  t.check({
+    id: 'silent-records',
+    title: 'The same app records with a preview started with disableAudio',
+    pass: started.outcome === 'resolved' && stopped.record.outcome === 'resolved',
+    actual: { start: brief(started), stop: stopped.record.error ?? stopped.path },
+  });
+  const elapsed = (stopAt - startedAt) / 1000;
+  await judgeRecording(t, 'silent-file', stopped.path, { audio: false, seconds: [Math.max(0.5, elapsed - 0.5), elapsed + 0.5], aspect: laidOut ? laidOut.width / laidOut.height : null });
+  ledger.settled();
+  await t.stop();
+});
+
+/** Presses a control of the page as a finger would reach it: the element's own click, after it is in view. */
+const press = (testId) =>
+  page.evaluate(`(() => {
+    const element = document.querySelector('[data-testid="${testId}"]');
+    if (!element || element.disabled) {
+      return element ? 'disabled' : 'missing';
+    }
+    element.scrollIntoView({ block: 'center' });
+    element.click();
+    return 'pressed';
+  })()`);
+const textOf = (testId) => page.evaluate(`document.querySelector('[data-testid="${testId}"]')?.textContent?.trim() ?? null`);
+async function awaitText(testId, wanted, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const text = await textOf(testId);
+    if (wanted(text) || Date.now() > deadline) {
+      return text;
+    }
+    await sleep(150);
+  }
+}
+
+defineCase('recording-ui', 'The page itself: Start recording, Stop recording and the result as the page plays it; a recording that ended by itself, or whose preview was stopped, is offered for collection; a start that is turned away leaves the page usable', async (t) => {
+  const audio = await audioWherePossible(t);
+  await drainRecording();
+  await t.start({ position: 'rear', ...FULL, disableAudio: !audio });
+  const mark = logMark();
+  const tabBefore = await page.evaluate(`document.querySelector('.cph-tab[aria-current="page"]')?.getAttribute('data-testid') ?? null`);
+  await press('tab-live');
+  await sleep(300);
+  const guidance = await textOf('record-audio');
+  const micButton = await page.evaluate(`document.querySelector('[data-testid="request-microphone"]') !== null`);
+  t.check({
+    id: 'guidance',
+    title: 'On Android the Recording panel says where the audio of a recording comes from, and no longer offers a button that asks the WebView for the microphone',
+    pass: typeof guidance === 'string' && guidance.length > 0 && micButton === false,
+    actual: { guidance, requestMicrophoneButton: micButton },
+  });
+
+  const pressedStart = await press('record-start');
+  const state = await awaitText('record-state', (text) => text === 'recording');
+  await sleep(1800);
+  const pressedStop = await press('record-stop');
+  // The page turns to its Results panel when a recording is delivered; the state is read after it.
+  await sleep(600);
+  await press('tab-results');
+  const shown = await page.evaluate(
+    `(async () => {
+      const deadline = performance.now() + 8000;
+      let video = null;
+      while (performance.now() < deadline) {
+        video = document.querySelector('video[data-testid="result-video"]');
+        if (video && video.readyState >= 2) {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 150));
+      }
+      if (!video) {
+        return { present: false };
+      }
+      const from = video.currentTime;
+      video.muted = true;
+      let played = null;
+      let playedWithinMs = null;
+      try {
+        await video.play();
+        // On a busy device the player takes a while to show its first frames: what counts is that the clock moves.
+        const asked = performance.now();
+        while (video.currentTime - from <= 0.2 && !video.ended && performance.now() - asked < 5000) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        video.pause();
+        played = video.currentTime - from;
+        playedWithinMs = Math.round(performance.now() - asked);
+      } catch (error) {
+        played = String(error?.message ?? error);
+      }
+      return { present: true, src: video.currentSrc || video.src, readyState: video.readyState, width: video.videoWidth, height: video.videoHeight, durationSeconds: video.duration, advancedSeconds: played, playedWithinMs };
+    })()`,
+    { timeoutMs: 20_000 },
+  );
+  await press('tab-live');
+  const stateAfter = await awaitText('record-state', (text) => text === 'idle');
+  const story = recordingStory(logSince(mark));
+  t.check({
+    id: 'start-stop-play',
+    title: 'Start recording shows the state "recording"; Stop recording returns it to "idle" and the Result panel holds a video element with the recorded file, which has a size, a duration and a clock that advances when it is played',
+    pass:
+      pressedStart === 'pressed' &&
+      state === 'recording' &&
+      pressedStop === 'pressed' &&
+      stateAfter === 'idle' &&
+      shown.present === true &&
+      shown.width > 0 &&
+      shown.height > 0 &&
+      shown.durationSeconds > 1 &&
+      typeof shown.advancedSeconds === 'number' &&
+      shown.advancedSeconds > 0.2 &&
+      story.starts.resolved.length === 1 &&
+      story.stops.resolved.length === 1 &&
+      /videoTmp(_\d+)?\.mp4/.test(shown.src ?? ''),
+    actual: { pressedStart, state, pressedStop, stateAfter, video: shown, native: { startsResolved: story.starts.resolved.length, stopsResolved: story.stops.resolved, startsRejected: story.starts.rejected, stopsRejected: story.stops.rejected } },
+  });
+
+  // A recording that ends by itself: the page does not claim to know; it offers the collection.
+  await awaitReady(5000);
+  const limitMark = logMark();
+  const limited = await harness.call('startRecordVideo', { maxDuration: 1500 });
+  const ended = await awaitLog(limitMark, /recording #\d+ ended in RECORDING/, 8000);
+  const hint = await awaitText('record-uncollected', (text) => typeof text === 'string' && text.length > 0, 4000);
+  const stateMeanwhile = await textOf('record-state');
+  const pressedCollect = await press('record-stop');
+  await sleep(1000);
+  await press('tab-live');
+  const stateCollected = await awaitText('record-state', (text) => text === 'idle', 6000);
+  const hintAfter = await textOf('record-uncollected');
+  const collectedStory = recordingStory(logSince(limitMark));
+  t.check({
+    id: 'ended-by-itself',
+    title: 'After maxDuration the page says that the recording may have ended and that Stop recording collects what it left - it shows no result of its own making; Stop recording then collects the kept file, once, and the hint goes',
+    pass: limited.outcome === 'resolved' && ended !== null && typeof hint === 'string' && /maxDuration/.test(hint) && pressedCollect === 'pressed' && hintAfter === null && stateCollected === 'idle' && collectedStory.stops.resolved.length === 1 && collectedStory.collected.length === 1 && collectedStory.stops.rejected.length === 0,
+    actual: { start: brief(limited), endedByItself: ended !== null, hint, stateMeanwhile, pressedCollect, hintAfter, stateCollected, native: { collected: collectedStory.collected, stopsResolved: collectedStory.stops.resolved, stopsRejected: collectedStory.stops.rejected } },
+  });
+
+  // The preview is stopped during a recording, with the page's own buttons: the page offers what
+  // the recording left, and Stop recording collects it although no preview is running.
+  const resultVideo = (otherThan) =>
+    page.evaluate(
+      `(async () => {
+        const deadline = performance.now() + 8000;
+        let video = null;
+        while (performance.now() < deadline) {
+          video = document.querySelector('video[data-testid="result-video"]');
+          if (video && video.readyState >= 1 && (video.currentSrc || video.src) !== ${JSON.stringify(otherThan ?? '')}) {
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 150));
+        }
+        return video ? { present: true, src: video.currentSrc || video.src, width: video.videoWidth, height: video.videoHeight, durationSeconds: video.duration } : { present: false };
+      })()`,
+      { timeoutMs: 20_000 },
+    );
+  await press('tab-results');
+  const before = await resultVideo(null);
+  await press('tab-live');
+  await awaitReady(5000);
+  const stopMark = logMark();
+  const pressedStartAgain = await press('record-start');
+  const stateAgain = await awaitText('record-state', (text) => text === 'recording');
+  await sleep(1500);
+  const pressedPreviewStop = await press('dock-stop');
+  const endedWithoutPreview = await awaitLog(stopMark, /recording #\d+ ended in FINALIZING/, 8000);
+  await press('tab-live');
+  const stopHint = await awaitText('record-uncollected', (text) => typeof text === 'string' && text.length > 0, 4000);
+  const running = await harness.call('isCameraStarted');
+  const pressedCollectKept = await press('record-stop');
+  const resolvedKept = await awaitLog(stopMark, /recording: stop resolved /, 8000);
+  await sleep(600);
+  await press('tab-results');
+  const kept = await resultVideo(before.present ? before.src : null);
+  await press('tab-live');
+  const stateKept = await awaitText('record-state', (text) => text === 'idle', 6000);
+  const hintKept = await textOf('record-uncollected');
+  const keptStory = recordingStory(logSince(stopMark));
+  t.check({
+    id: 'preview-stopped',
+    title: 'Stop preview during a recording: the page says that what the recording left may be waiting; with no preview running, Stop recording collects the file once, the Result panel shows it as another video than before, and the hint goes',
+    pass:
+      pressedStartAgain === 'pressed' &&
+      stateAgain === 'recording' &&
+      pressedPreviewStop === 'pressed' &&
+      endedWithoutPreview !== null &&
+      typeof stopHint === 'string' &&
+      /preview was stopped/.test(stopHint) &&
+      running.result?.value === false &&
+      pressedCollectKept === 'pressed' &&
+      resolvedKept !== null &&
+      kept.present === true &&
+      /videoTmp(_\d+)?\.mp4/.test(kept.src ?? '') &&
+      kept.src !== before.src &&
+      kept.durationSeconds > 0.8 &&
+      stateKept === 'idle' &&
+      hintKept === null &&
+      keptStory.starts.resolved.length === 1 &&
+      keptStory.collected.length === 1 &&
+      keptStory.stops.resolved.length === 1 &&
+      keptStory.stops.rejected.length === 0,
+    actual: { pressedStartAgain, stateAgain, pressedPreviewStop, endedWithoutPreview: endedWithoutPreview !== null, stopHint, isCameraStarted: brief(running), pressedCollectKept, before, kept, stateKept, hintKept, native: { collected: keptStory.collected, stopsResolved: keptStory.stops.resolved, stopsRejected: keptStory.stops.rejected } },
+  });
+
+  // A failure and the way out of it, with the page's own buttons: with no preview Start recording
+  // is turned away and the page is idle again; after Start preview the next recording is ordinary.
+  const pageLog = () => page.evaluate(`JSON.stringify(window.__cameraPreviewHarness.log().slice(-8))`);
+  const pressedWithoutPreview = await press('record-start');
+  await sleep(1200);
+  const stateRefused = await textOf('record-state');
+  const logRefused = await pageLog();
+  // The page's Start preview uses the page's own options, which record audio; where this app
+  // cannot be given the microphone the preview is started without audio instead.
+  const pressedPreviewStart = audio ? await press('dock-start') : ((await t.start({ position: 'rear', ...FULL, disableAudio: true })), 'started-without-audio');
+  const readyAgain = await awaitReady(10_000);
+  await press('tab-live');
+  const recoverMark = logMark();
+  const pressedRecover = await press('record-start');
+  const stateRecover = await awaitText('record-state', (text) => text === 'recording');
+  await sleep(1500);
+  const pressedRecoverStop = await press('record-stop');
+  const resolvedRecover = await awaitLog(recoverMark, /recording: stop resolved /, 8000);
+  await sleep(600);
+  await press('tab-live');
+  const stateRecovered = await awaitText('record-state', (text) => text === 'idle', 6000);
+  const recoverStory = recordingStory(logSince(recoverMark));
+  t.check({
+    id: 'failure-and-recovery',
+    title: 'With no preview running, Start recording is rejected with "Camera is not running" and the page is idle again; after Start preview the same buttons record and stop an ordinary recording',
+    pass:
+      pressedWithoutPreview === 'pressed' &&
+      stateRefused === 'idle' &&
+      /Camera is not running/.test(logRefused ?? '') &&
+      (pressedPreviewStart === 'pressed' || pressedPreviewStart === 'started-without-audio') &&
+      readyAgain !== null &&
+      pressedRecover === 'pressed' &&
+      stateRecover === 'recording' &&
+      pressedRecoverStop === 'pressed' &&
+      resolvedRecover !== null &&
+      stateRecovered === 'idle' &&
+      recoverStory.starts.resolved.length === 1 &&
+      recoverStory.stops.resolved.length === 1 &&
+      recoverStory.stops.rejected.length === 0,
+    actual: { pressedWithoutPreview, stateRefused, refusedInThePageLog: /Camera is not running/.test(logRefused ?? ''), pressedPreviewStart, readyAgain, pressedRecover, stateRecover, pressedRecoverStop, stateRecovered, native: { startsResolved: recoverStory.starts.resolved.length, stopsResolved: recoverStory.stops.resolved, stopsRejected: recoverStory.stops.rejected } },
+  });
+  if (tabBefore) {
+    await press(tabBefore);
+  }
+  await t.stop();
+});
+
 // ------------------------------------------------------------------ run
 
 let exitCode = 1;
@@ -3130,6 +4755,15 @@ try {
     }
   }
 
+  // Every recorder of the run, with what CameraX logged about its release: evidence for finding P4 of
+  // stage 3C, not a check. A line that is missing here is an observation that is missing.
+  const recorders = recorderReleases(recorderLog());
+  if (recorders.length > 0) {
+    const unseen = recorders.filter((entry) => entry.finalized !== null && entry.released === null);
+    const unended = recorders.filter((entry) => entry.finalized === null && entry.released === null);
+    measurements.recorders = { all: recorders.length, releaseSeen: recorders.length - unseen.length - unended.length, releaseNotSeen: unseen, neverFinalised: unended, ledger: recorders };
+    report.note(`recorders in this run's log: ${recorders.length}; release seen for ${recorders.length - unseen.length - unended.length}, not seen for ${unseen.length}${unseen.length > 0 ? ` (${unseen.map((entry) => `#${entry.recording} of process ${entry.pid}, finalised ${entry.finalized}`).join('; ')})` : ''}, never finalised ${unended.length}`);
+  }
   writeFileSync(join(outDir, 'logcat.txt'), device.adbRaw(['logcat', '-d', '-v', 'time', '-s', `${LOG_TAG}:V`, 'CameraPreview:V', 'AndroidRuntime:E', 'Capacitor:E']));
   // Before the report is written, so that the report says whether the device is as it was.
   const notPutBack = putBack('the end of the run');

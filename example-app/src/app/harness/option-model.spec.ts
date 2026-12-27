@@ -135,6 +135,15 @@ describe('option-model', () => {
       form.position = { send: true, value: 'rear' };
       expect(buildRecordOptions(form)).toEqual({ position: 'rear', withFlash: true, maxDuration: 1500 });
     });
+
+    it('sends maxDuration 0 and withFlash false when they are chosen, instead of omitting them', () => {
+      const form = emptyRecordForm();
+      // Android reads 0 as "no limit" and false as "no torch"; sending them is still a deliberate input.
+      form.maxDuration = { send: true, value: 0 };
+      form.withFlash = 'false';
+
+      expect(buildRecordOptions(form)).toEqual({ maxDuration: 0, withFlash: false });
+    });
   });
 
   describe('parsers for untyped input', () => {

@@ -1,8 +1,6 @@
 import {
-  ANDROID_NEXT_STAGE,
   COVERAGE_ITEMS,
   METHOD_NAMES,
-  type MethodName,
   coverageIdsForCall,
   coverageItem,
   isExpectedUnsupported,
@@ -88,59 +86,53 @@ describe('capabilities', () => {
     expect(isExpectedUnsupported('stopRecordVideo', 'ios')).toBeFalse();
   });
 
-  it('describes Android at migration stage 3B: nine methods work, the two recording methods reject by design', () => {
-    const working: MethodName[] = [
-      'start',
-      'stop',
-      'isCameraStarted',
-      'flip',
-      'capture',
-      'captureSample',
-      'getSupportedFlashModes',
-      'setFlashMode',
-      'setOpacity',
-    ];
-    const rejecting: MethodName[] = ['startRecordVideo', 'stopRecordVideo'];
-    expect([...working, ...rejecting].sort()).toEqual([...METHOD_NAMES].sort());
-    expect(ANDROID_NEXT_STAGE).toBe('not available in this build (migration stage 3b)');
-
-    for (const method of working) {
+  it('describes Android at migration stage 3C: all eleven methods work, recording included', () => {
+    for (const method of METHOD_NAMES) {
       expect(supportFor(method, 'android').level).withContext(method).toBe('supported');
+      // Nothing is the build's limitation any more: a rejection of any method is a failure of the run.
       expect(isExpectedUnsupported(method, 'android')).withContext(method).toBeFalse();
-      // A rejection of an implemented method is a failure of the run, never the build's limitation.
-      expect(supportFor(method, 'android').note ?? '')
-        .withContext(method)
-        .not.toContain(ANDROID_NEXT_STAGE);
     }
-    for (const method of rejecting) {
-      // A rejection of these is the build's stated limitation, not a failure of the run.
-      expect(isExpectedUnsupported(method, 'android')).withContext(method).toBeTrue();
-      expect(supportFor(method, 'android').note).withContext(method).toContain(ANDROID_NEXT_STAGE);
+    // No entry names a migration stage or a method that is not available yet.
+    for (const item of COVERAGE_ITEMS) {
+      expect(item.support.android.note ?? '')
+        .withContext(item.id)
+        .not.toMatch(/not available in this build|migration stage/i);
     }
+
+    // Recording: when the start resolves, what the stop hands out, and who asks for the microphone.
+    expect(supportFor('startRecordVideo', 'android').note).toContain('resolves once the recorder has started');
+    expect(supportFor('startRecordVideo', 'android').note).toContain('asks for the microphone itself');
+    expect(supportFor('stopRecordVideo', 'android').note).toContain('{ videoFilePath }');
+    expect(supportFor('stopRecordVideo', 'android').note).toContain('with or without a preview running');
+    expect(supportFor('start.disableAudio', 'android')).toEqual({
+      level: 'supported',
+      note: 'recordings of this preview have no audio track, and the microphone is not asked for',
+    });
+    // The two keys the typings do not declare are the two recording options Android uses.
+    expect(supportFor('startRecordVideo.withFlash', 'android').level).toBe('supported');
+    expect(supportFor('startRecordVideo.withFlash', 'android').note).toContain('torch');
+    expect(supportFor('startRecordVideo.maxDuration', 'android').level).toBe('supported');
+    expect(supportFor('startRecordVideo.maxDuration', 'android').note).toContain('milliseconds');
+    expect(supportFor('startRecordVideo.maxDuration', 'android').note).toContain('0 or omitted means no limit');
+    // The declared ones are accepted and not used: a recording is of the lens and rectangle of the preview.
+    for (const key of ['position', 'width', 'height']) {
+      expect(supportFor(`startRecordVideo.${key}`, 'android'))
+        .withContext(key)
+        .toEqual({
+          level: 'partial',
+          note: 'accepted and ignored: the lens in use and the preview rectangle are recorded',
+        });
+    }
+    // Those three are the only options of any call that Android does not act on.
+    const notActedOn = COVERAGE_ITEMS.filter(
+      (item) => item.kind === 'call-option' && item.support.android.level !== 'supported',
+    ).map((item) => item.id);
+    expect(notActedOn.sort()).toEqual(['startRecordVideo.height', 'startRecordVideo.position', 'startRecordVideo.width']);
+
     // A sample is base64 whatever storeToFile says, and its quality is checked like a capture's.
     expect(supportFor('captureSample', 'android').note).toContain('always base64');
     expect(supportFor('captureSample.quality', 'android').level).toBe('supported');
     expect(supportFor('start.storeToFile', 'android').note).toContain('capture() only');
-    // Their options are marked with the method; the options of the working methods are not.
-    for (const item of COVERAGE_ITEMS.filter((entry) => entry.kind === 'call-option')) {
-      const ownMethod = item.id.split('.')[0] as MethodName;
-      expect(item.support.android.level === 'unsupported').withContext(item.id).toBe(rejecting.includes(ownMethod));
-    }
-    // The only entries that still name the next stage are the recording methods, their options and
-    // the start option that only recording reads.
-    const naming = COVERAGE_ITEMS.filter((item) => (item.support.android.note ?? '').includes(ANDROID_NEXT_STAGE)).map((item) => item.id);
-    expect(naming.sort()).toEqual(
-      [
-        'startRecordVideo',
-        'stopRecordVideo',
-        'startRecordVideo.position',
-        'startRecordVideo.width',
-        'startRecordVideo.height',
-        'startRecordVideo.withFlash',
-        'startRecordVideo.maxDuration',
-        'start.disableAudio',
-      ].sort(),
-    );
     // Flash, opacity and the gestures are implemented: what they need is said where it is asked for.
     expect(supportFor('getSupportedFlashModes', 'android').note).toContain('an empty list when it has none');
     expect(supportFor('setFlashMode.flashMode', 'android').level).toBe('supported');
@@ -151,6 +143,21 @@ describe('capabilities', () => {
     expect(supportFor('start.enableZoom', 'android').note).toContain('inside the preview rectangle');
     // The footer option now applies without a height as well.
     expect(supportFor('start.paddingBottom', 'android').level).toBe('supported');
+  });
+
+  it('keeps recording as it was on iOS and the web', () => {
+    expect(supportFor('startRecordVideo', 'ios').level).toBe('partial');
+    expect(supportFor('stopRecordVideo', 'ios').level).toBe('partial');
+    expect(supportFor('startRecordVideo', 'web').level).toBe('unsupported');
+    expect(supportFor('stopRecordVideo', 'web').level).toBe('unsupported');
+    for (const key of ['position', 'width', 'height', 'withFlash', 'maxDuration']) {
+      expect(supportFor(`startRecordVideo.${key}`, 'ios')).withContext(key).toEqual({ level: 'unsupported', note: 'ignored' });
+      expect(supportFor(`startRecordVideo.${key}`, 'web'))
+        .withContext(key)
+        .toEqual({ level: 'unsupported', note: 'method rejects' });
+    }
+    expect(supportFor('start.disableAudio', 'ios').level).toBe('supported');
+    expect(supportFor('start.disableAudio', 'web')).toEqual({ level: 'supported', note: 'omitting it asks for the microphone' });
   });
 
   it('marks the method and each option key that was sent as exercised', () => {

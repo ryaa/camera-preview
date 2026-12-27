@@ -226,6 +226,169 @@ describe('HomePage', () => {
     expect(result?.querySelectorAll('tbody tr').length).toBe(10);
   });
 
+  describe('recording from the Live panel', () => {
+    /** A file URL the test browser can be given without asking the test server for it. */
+    let videoFilePath = '';
+    const disabled = (id: string): boolean | undefined => byTestId(id)?.hasAttribute('disabled');
+
+    beforeEach(() => {
+      videoFilePath = URL.createObjectURL(new Blob([], { type: 'video/mp4' }));
+    });
+
+    afterEach(() => {
+      URL.revokeObjectURL(videoFilePath);
+    });
+
+    it('starts a recording, stops it and shows its file in the video element', async () => {
+      await create();
+      plugin.resolves('startRecordVideo').resolves('stopRecordVideo', { videoFilePath });
+      click('dock-start');
+      await stable();
+      click('tab-live');
+      ui.recordForm.set({ ...ui.recordForm(), withFlash: 'true' });
+
+      click('record-start');
+      await stable();
+
+      expect(plugin.calls.find((call) => call.method === 'startRecordVideo')?.args).toEqual({ withFlash: true });
+      expect(byTestId('record-state')?.textContent).toContain('recording');
+      expect(disabled('record-start')).toBeTrue();
+      expect(byTestId('record-uncollected')).toBeNull();
+
+      click('record-stop');
+      await stable();
+
+      expect(ui.panel()).toBe('results');
+      expect(byTestId('result-video')?.getAttribute('src')).toBe(harness.lastVideo()?.webViewUrl ?? 'no video');
+      expect(harness.lastVideo()?.path).toBe(videoFilePath);
+      expect(element.textContent).toContain(videoFilePath);
+      expect(harness.recording()).toBe('idle');
+    });
+
+    it('shows why a start was rejected and is ready to start again', async () => {
+      await create();
+      plugin.rejects('startRecordVideo', { message: 'Permission failed: user denied access to microphone.' });
+      click('dock-start');
+      await stable();
+      click('tab-live');
+
+      click('record-start');
+      await stable();
+
+      const last = byTestId('status-last')?.textContent ?? '';
+      expect(last).toContain('startRecordVideo() rejected');
+      expect(last).toContain('Permission failed: user denied access to microphone.');
+      // Recording is implemented on Android: this is a failure, not a limitation of the platform.
+      expect(last).not.toContain('expected');
+      expect(byTestId('record-state')?.textContent).toContain('idle');
+      expect(disabled('record-start')).toBeFalse();
+      expect(harness.session()).toBe('running');
+    });
+
+    it('says that a recording may have ended when its maxDuration has elapsed, and collects nothing by itself', async () => {
+      await create();
+      plugin.resolves('startRecordVideo');
+      click('dock-start');
+      await stable();
+      click('tab-live');
+      ui.recordForm.set({ ...ui.recordForm(), maxDuration: { send: true, value: 30 } });
+
+      click('record-start');
+      // The limit is a timer of the harness, which the page is not stable before: this waits for it.
+      await stable();
+
+      expect(harness.uncollectedRecording()).toBe('max-duration');
+      expect(byTestId('record-uncollected')?.textContent).toContain('may have ended by itself');
+      expect(byTestId('record-state')?.textContent).toContain('recording');
+      expect(plugin.countOf('stopRecordVideo')).toBe(0);
+      expect(harness.lastVideo()).toBeNull();
+      expect(disabled('record-stop')).toBeFalse();
+    });
+
+    it('offers what a recording left after the preview was stopped, and shows it once collected', async () => {
+      await create();
+      plugin.resolves('startRecordVideo');
+      click('dock-start');
+      await stable();
+      click('tab-live');
+      click('record-start');
+      await stable();
+
+      click('dock-stop');
+      await stable();
+
+      expect(harness.session()).toBe('idle');
+      expect(byTestId('record-state')?.textContent).toContain('idle');
+      expect(byTestId('record-uncollected')?.textContent).toContain('The preview was stopped during a recording');
+      expect(disabled('record-start')).toBeFalse();
+      expect(disabled('record-stop')).toBeFalse();
+
+      plugin.resolves('stopRecordVideo', { videoFilePath });
+      click('record-stop');
+      await stable();
+
+      expect(ui.panel()).toBe('results');
+      expect(byTestId('result-video')).not.toBeNull();
+      click('tab-live');
+      expect(byTestId('record-uncollected')).toBeNull();
+    });
+
+    it('takes a pause of the app as the end of a recording and offers what it left', async () => {
+      await create();
+      plugin.resolves('startRecordVideo');
+      click('dock-start');
+      await stable();
+      click('tab-live');
+      click('record-start');
+      await stable();
+      expect(harness.recording()).toBe('recording');
+
+      // In a browser the App plugin reports a page that became hidden as a pause. Its listeners are
+      // attached once the plugin has loaded, which nothing here can await: ask until one answers.
+      spyOnProperty(document, 'hidden').and.returnValue(true);
+      for (let attempt = 0; attempt < 200 && harness.recording() === 'recording'; attempt++) {
+        document.dispatchEvent(new Event('visibilitychange'));
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      fixture.detectChanges();
+
+      expect(harness.log().some((entry) => entry.kind === 'lifecycle' && entry.text === 'app: pause')).toBeTrue();
+      expect(harness.recording()).toBe('idle');
+      expect(harness.session()).toBe('running');
+      expect(byTestId('record-uncollected')?.textContent).toContain('The app was paused during a recording');
+      expect(disabled('record-start')).toBeFalse();
+      expect(disabled('record-stop')).toBeFalse();
+    });
+
+    it('offers no microphone request on Android and says where the audio of a recording is decided', async () => {
+      await create('android');
+      click('tab-live');
+
+      expect(byTestId('request-microphone')).toBeNull();
+      expect(byTestId('panel')?.textContent).not.toContain('grant it first');
+      expect(byTestId('record-audio')?.textContent).toContain('unless the preview was started with disableAudio true');
+
+      click('tab-configure');
+      click('start-disableAudio-true');
+      click('dock-start');
+      await stable();
+      click('tab-live');
+
+      expect(plugin.calls.find((call) => call.method === 'start')?.args).toEqual(jasmine.objectContaining({ disableAudio: true }));
+      expect(byTestId('record-audio')?.textContent).toContain('no audio track');
+      expect(byTestId('record-audio')?.textContent).toContain('the microphone is not asked for');
+    });
+
+    it('keeps the microphone request where the plugin does not ask itself', async () => {
+      await create('ios');
+      click('tab-live');
+
+      expect(byTestId('request-microphone')).not.toBeNull();
+      expect(byTestId('panel')?.textContent).toContain('grant it first');
+      expect(byTestId('record-audio')).toBeNull();
+    });
+  });
+
   describe('when the device turns while a preview is running', () => {
     let size = { width: 400, height: 800 };
     const resize = (width: number, height: number): void => {

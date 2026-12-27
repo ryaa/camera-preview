@@ -1,5 +1,6 @@
 package com.ahm.capacitor.camera.preview;
 
+import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Context;
 import android.content.res.Configuration;
@@ -45,13 +46,26 @@ import androidx.camera.core.resolutionselector.ResolutionFilter;
 import androidx.camera.core.resolutionselector.ResolutionSelector;
 import androidx.camera.core.resolutionselector.ResolutionStrategy;
 import androidx.camera.lifecycle.ProcessCameraProvider;
+import androidx.camera.video.AudioStats;
+import androidx.camera.video.FallbackStrategy;
+import androidx.camera.video.FileOutputOptions;
+import androidx.camera.video.PendingRecording;
+import androidx.camera.video.Quality;
+import androidx.camera.video.QualitySelector;
+import androidx.camera.video.Recorder;
+import androidx.camera.video.Recording;
+import androidx.camera.video.RecordingStats;
+import androidx.camera.video.VideoCapture;
+import androidx.camera.video.VideoRecordEvent;
 import androidx.camera.view.PreviewView;
 import androidx.core.content.ContextCompat;
+import androidx.core.util.Consumer;
 import androidx.lifecycle.LiveData;
 import androidx.lifecycle.Observer;
 import com.google.common.util.concurrent.ListenableFuture;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
@@ -130,14 +144,27 @@ import java.util.concurrent.TimeUnit;
  * that waited for a larger still stream resumes when those answers are in. Pinch and tap are seen
  * through the window ({@link PreviewTouchObserver}) and act only inside the preview rectangle.
  *
- * <p><b>Migration stage 3B.</b> Recording is not built yet.
+ * <p><b>Recording.</b> Who records, and what each call is told, is decided by
+ * {@link RecordingController}; this class is the camera it records with
+ * ({@link RecordingController.Camera}). A recording gets a generation of its own, bound on demand:
+ * preview + video + still, or preview + video when that cannot be bound. If neither can, the
+ * recording does not start and the idle use cases are bound again - the preview does not fail for
+ * it. While that generation is the current one its geometry is fixed: a turn of the display or a
+ * resized rectangle keeps the preview upright and rebinds nothing, and a picture is refused for as
+ * long as the rectangle and the display are not those the generation was bound with. A picture
+ * taken while recording comes from the still stream that is bound, of the default budget, without
+ * a rebind. When the recording ends - whichever way, the controller says so once - the idle use
+ * cases are bound again with the geometry that is current then, unless the session is paused,
+ * failed or closed: a resume binds them anyway.
+ *
+ * <p><b>Migration stage 3C.</b> Every method of the Android API runs on CameraX.
  */
-final class CameraXPreviewSession {
+final class CameraXPreviewSession implements RecordingController.Camera {
 
     static final String TAG = "CameraXPreviewSession";
 
     /** Appears once per session in the log, so a run can show which backend was in use. */
-    static final String BACKEND_MARKER = "backend=camerax stage=3b";
+    static final String BACKEND_MARKER = "backend=camerax stage=3c";
 
     /**
      * Quality of the JPEG the camera produces, a constant of every still use case. The caller's
@@ -163,6 +190,18 @@ final class CameraXPreviewSession {
     static final String ERROR_SWITCHED_BEFORE_SAMPLE = "camera was switched before the capture sample completed";
     static final String ERROR_RESTARTED_BEFORE_SAMPLE = "camera preview was restarted before the capture sample completed";
     static final String ERROR_FAILED_BEFORE_SAMPLE = "camera preview failed before the capture sample completed";
+
+    /** What a recording is told on a preview that has not shown a frame, is paused, or is being rebound. */
+    static final String ERROR_PREVIEW_NOT_READY = "camera preview is not ready";
+    static final String ERROR_RECORD_WHILE_CAPTURE = "video recording cannot start while a capture is in progress";
+    static final String ERROR_RECORD_WHILE_SAMPLE = "video recording cannot start while a capture sample is in progress";
+    static final String ERROR_RECORD_WHILE_FLASH = "video recording cannot start while a flash mode change is in progress";
+    static final String ERROR_RECORDING_SET_PREFIX = "the camera cannot record video with this preview: ";
+    static final String ERROR_RECORDING_NOT_BOUND = "the recording use cases are not ready";
+    /** The recording is bound without a still use case: this device could not bind one next to the video. */
+    static final String ERROR_CAPTURE_WHILE_RECORDING_UNAVAILABLE = "capture is not available while recording on this device";
+    /** The rectangle or the display is not what the recording was bound with: a picture would not match what is shown. */
+    static final String ERROR_CAPTURE_GEOMETRY_CHANGED = "capture is not available until the recording stops: the preview geometry changed";
 
     static final String ERROR_PAUSED_BEFORE_FLASH = "camera preview was paused before the flash mode was set";
     static final String ERROR_DESTROYED_BEFORE_FLASH = "camera preview was destroyed before the flash mode was set";
@@ -241,6 +280,35 @@ final class CameraXPreviewSession {
         void onPreviewRecovered(CameraXPreviewSession session);
     }
 
+    /**
+     * What the session tells whoever owns recordings. Always called on the main thread.
+     *
+     * <p>The two recorder callbacks carry a recording id and nothing of the session: the recorder
+     * keeps its listener until the file is finished, which can be after the session is closed.
+     */
+    interface RecordingListener {
+        /** The idle preview of {@code session} shows frames on a resumed host. */
+        void onIdlePreviewReady(CameraXPreviewSession session);
+
+        /** The recording generation of {@code id} shows frames: its recorder can be started. */
+        void onRecordingSetReady(CameraXPreviewSession session, long id);
+
+        /** The use cases of the recording {@code id} could not be bound; the idle ones are bound again. */
+        void onRecordingSetFailed(CameraXPreviewSession session, long id, String reason);
+
+        /** The preview of {@code session} failed. Called after {@link Listener#onPreviewFailed}. */
+        void onPreviewFailed(CameraXPreviewSession session, String reason);
+
+        void onRecorderStarted(long id);
+
+        /**
+         * @param error the error code of the recorder's {@code Finalize} event
+         * @param audioState the state of the audio when the recording ended, from the same event: a
+         *        recorder that lost its audio goes on with the picture and reports no error for it
+         */
+        void onRecorderFinalized(long id, int error, int audioState);
+    }
+
     /** The options of {@code start()} the session needs. */
     static final class Config {
 
@@ -255,6 +323,8 @@ final class CameraXPreviewSession {
         final boolean enableOpacity;
         /** {@code enableZoom}: a pinch on the preview zooms and a tap on it focuses. */
         final boolean enableZoom;
+        /** {@code disableAudio}: recordings of this session have no sound and never ask for the microphone. */
+        final boolean disableAudio;
 
         Config(boolean frontCamera, PreviewGeometry.Request rectangle, boolean storeToFile, boolean exifPreserving) {
             this(frontCamera, rectangle, storeToFile, exifPreserving, false, false, false);
@@ -269,6 +339,20 @@ final class CameraXPreviewSession {
             boolean enableOpacity,
             boolean enableZoom
         ) {
+            this(frontCamera, rectangle, storeToFile, exifPreserving, toBack, enableOpacity, enableZoom, false);
+        }
+
+        Config(
+            boolean frontCamera,
+            PreviewGeometry.Request rectangle,
+            boolean storeToFile,
+            boolean exifPreserving,
+            boolean toBack,
+            boolean enableOpacity,
+            boolean enableZoom,
+            boolean disableAudio
+        ) {
+            this.disableAudio = disableAudio;
             this.frontCamera = frontCamera;
             this.rectangle = rectangle;
             this.storeToFile = storeToFile;
@@ -332,6 +416,20 @@ final class CameraXPreviewSession {
 
         /** Called before each bind attempt; throwing makes that attempt fail. */
         void beforeBind(BindLadder.Configuration configuration) throws Exception {}
+
+        /** Gives a recording that was prepared its audio. Called only when audio was asked for. */
+        @SuppressLint("MissingPermission") // As startRecorder(), which is where it is called.
+        PendingRecording enableAudio(PendingRecording pending) {
+            return pending.withAudioEnabled();
+        }
+
+        /**
+         * Starts a recording that was prepared. A test may throw instead, or start it with a
+         * listener of its own that passes the recorder's events on later, or never.
+         */
+        Recording startRecording(PendingRecording pending, Executor executor, Consumer<VideoRecordEvent> listener) {
+            return pending.start(executor, listener);
+        }
 
         /**
          * Called with every accepted surface request, after its slot exists and before the request
@@ -628,6 +726,20 @@ final class CameraXPreviewSession {
         /** Where the container is among the children of its parent, -1 when it is not there. */
         int containerIndex = -1;
         boolean captureWaitsForFlash;
+        /** The recording this generation was bound for, 0 for an idle generation. */
+        long recordingGeneration;
+        /** The recording the session's camera is given to until the controller says that it ended, 0 for none. */
+        long recordingClaim;
+        Size videoResolution;
+        Rect videoCrop;
+        int videoRotationDegrees = -1;
+        int videoTargetRotation = -1;
+        /** The quality the recorder's stream was selected for, as CameraX names it; null without one. */
+        String videoQuality;
+        /** The rectangle or the display is not what the recording generation was bound with. */
+        boolean geometryStale;
+        /** The torch was asked for by a recording with {@code withFlash}, on the generation that is current. */
+        boolean recordingLight;
 
         @Override
         public String toString() {
@@ -725,6 +837,12 @@ final class CameraXPreviewSession {
         Preview preview;
         ImageCapture capture;
         ImageAnalysis analysis;
+        /** The video use case of a recording generation; null for an idle one. */
+        VideoCapture<Recorder> video;
+        /** The recording this generation was begun for; 0 for an idle generation. */
+        long recordingId;
+        /** The rotation the preview use case was last given: the bind's, or a later one while a recording keeps the generation. */
+        int previewRotation;
         /** The analyzer of {@link #analysis} and the owner of its sample requests; null without an analysis stream. */
         FrameTap tap;
         /** The still requirement this generation's still stream was chosen for. */
@@ -770,7 +888,7 @@ final class CameraXPreviewSession {
         }
 
         UseCase[] useCases() {
-            List<UseCase> all = new ArrayList<>(3);
+            List<UseCase> all = new ArrayList<>(4);
             if (preview != null) {
                 all.add(preview);
             }
@@ -779,6 +897,9 @@ final class CameraXPreviewSession {
             }
             if (analysis != null) {
                 all.add(analysis);
+            }
+            if (video != null) {
+                all.add(video);
             }
             return all.toArray(new UseCase[0]);
         }
@@ -1062,6 +1183,17 @@ final class CameraXPreviewSession {
     /** The one bound of a capture's wait for a larger still stream. Nothing moves it. */
     private Runnable parkedCaptureDeadline;
 
+    private RecordingListener recordingListener;
+    /**
+     * The recording this session's camera is given to: from the request for its use cases until
+     * the controller says that it ended. 0 when none. Main thread only.
+     */
+    private long recordingClaim;
+    /** The step the idle ladder started at before the recording, so that the idle generation after it starts there too. */
+    private BindLadder.Configuration idleStepBeforeRecording = BindLadder.Configuration.I0;
+    /** The generation whose torch a recording with {@code withFlash} asked for; null when none did. */
+    private Bound recordingLight;
+
     private final View.OnLayoutChangeListener layoutListener = (view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
         if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) {
             requestGeometryCheck();
@@ -1135,6 +1267,8 @@ final class CameraXPreviewSession {
                 config.enableOpacity +
                 " enableZoom=" +
                 config.enableZoom +
+                " disableAudio=" +
+                config.disableAudio +
                 " density=" +
                 density +
                 " sdk=" +
@@ -1523,8 +1657,13 @@ final class CameraXPreviewSession {
             (from, to, reason) -> {
                 Log.w(TAG, "the use-case set " + from + " could not be bound (" + reason + "); binding " + to);
                 // The reduced set is a generation of its own, with new use-case instances. A call
-                // that waits moves to it and keeps its deadline.
-                Bound fallback = openGeneration(GenerationEvidence.Reason.FALLBACK);
+                // that waits moves to it and keeps its deadline. The reduced set of a recording is
+                // a recording generation again, for the same recording.
+                long recording = generation[0].recordingId;
+                Bound fallback = openGeneration(
+                    from.isRecording() ? GenerationEvidence.Reason.RECORDING : GenerationEvidence.Reason.FALLBACK
+                );
+                fallback.recordingId = recording;
                 fallback.cameraReported = true;
                 fallback.outputReported = true;
                 long number = fallback.id.generation;
@@ -1537,6 +1676,11 @@ final class CameraXPreviewSession {
 
         Bound g = generation[0];
         if (!result.isBound()) {
+            if (g.recordingId != 0L) {
+                // A recording that cannot be bound does not start. The preview does not fail for it.
+                onRecordingSetNotBound(g, result.failure);
+                return;
+            }
             failStartup(ERROR_START_PREFIX + result.failure);
             return;
         }
@@ -1546,6 +1690,9 @@ final class CameraXPreviewSession {
         event("bound g" + g.id.generation + " " + g.configuration);
         applyControls(g);
         Log.i(TAG, "bound " + snapshot() + " density=" + density + " " + describeSelectors(g));
+        if (g.video != null) {
+            Log.i(TAG, "recording set " + describeRecordingSet(g));
+        }
     }
 
     /** One bind attempt with new use-case instances. Leaves nothing bound when it throws. */
@@ -1571,13 +1718,28 @@ final class CameraXPreviewSession {
         }
         final Preview preview = previewBuilder.build();
 
-        final ImageCapture capture = new ImageCapture.Builder()
-            .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-            .setJpegQuality(SOURCE_JPEG_QUALITY)
-            .setFlashMode(ImageCapture.FLASH_MODE_OFF)
-            .setResolutionSelector(stillSelectorFor(g, wide, width, height))
-            .setTargetRotation(rotation)
-            .build();
+        // A recording keeps the still stream of the default budget next to its video, whatever
+        // the session's requirement has grown to: a larger still is not available while recording.
+        // Its reduced set has no still use case at all.
+        final boolean recording = configuration.isRecording();
+        final ImageCapture capture =
+            configuration == BindLadder.Configuration.R1
+                ? null
+                : new ImageCapture.Builder()
+                      .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                      .setJpegQuality(SOURCE_JPEG_QUALITY)
+                      .setFlashMode(ImageCapture.FLASH_MODE_OFF)
+                      .setResolutionSelector(stillSelectorFor(g, wide, width, height, !recording))
+                      .setTargetRotation(rotation)
+                      .build();
+
+        VideoCapture<Recorder> video = null;
+        if (recording) {
+            // Bound for one recording and unbound when it ends. The rotation is the display's at
+            // this bind and stays that for the whole recording.
+            Recorder recorder = new Recorder.Builder().setQualitySelector(videoQualitySelector()).build();
+            video = new VideoCapture.Builder<>(recorder).setTargetRotation(rotation).build();
+        }
 
         ImageAnalysis analysis = null;
         FrameTap tap = null;
@@ -1597,9 +1759,15 @@ final class CameraXPreviewSession {
         final long number = g.id.generation;
         preview.setSurfaceProvider(mainExecutor, (request) -> onSurfaceRequested(number, request));
 
-        UseCaseGroup.Builder group = new UseCaseGroup.Builder().addUseCase(preview).addUseCase(capture).setViewPort(viewPort);
+        UseCaseGroup.Builder group = new UseCaseGroup.Builder().addUseCase(preview).setViewPort(viewPort);
+        if (capture != null) {
+            group.addUseCase(capture);
+        }
         if (analysis != null) {
             group.addUseCase(analysis);
+        }
+        if (video != null) {
+            group.addUseCase(video);
         }
         CameraSelector selector = g.front ? CameraSelector.DEFAULT_FRONT_CAMERA : CameraSelector.DEFAULT_BACK_CAMERA;
 
@@ -1608,13 +1776,15 @@ final class CameraXPreviewSession {
             camera = provider.bindToLifecycle(lifecycleOwner, selector, group.build());
         } catch (Exception exception) {
             preview.setSurfaceProvider(null);
-            unbindQuietly(preview, capture, analysis);
+            unbindQuietly(preview, capture, analysis, video);
             throw exception;
         }
 
         g.preview = preview;
+        g.previewRotation = rotation;
         g.capture = capture;
         g.analysis = analysis;
+        g.video = video;
         g.tap = tap;
         g.camera = camera;
         g.viewPort = viewPort;
@@ -1668,7 +1838,13 @@ final class CameraXPreviewSession {
         g.preview = null;
         g.capture = null;
         g.analysis = null;
+        g.video = null;
         g.camera = null;
+        if (recordingLight == g) {
+            // The light a recording asked for goes out with the camera of the generation that lit
+            // it. No later generation lights it again: it never was the session's flash mode.
+            recordingLight = null;
+        }
         // g.tap stays: a frame that is still on its way finds a tracker that has ended.
         if (g.sampleExecutor != null) {
             if (pendingViewExecutor == g.sampleExecutor) {
@@ -1724,6 +1900,9 @@ final class CameraXPreviewSession {
         }
         event("host released: the preview failed");
         listener.onPreviewFailed(this);
+        if (recordingListener != null) {
+            recordingListener.onPreviewFailed(this, "the camera preview failed");
+        }
     }
 
     /** The failed session shows frames again: it takes back what a preview needs. */
@@ -1900,6 +2079,19 @@ final class CameraXPreviewSession {
         continueParkedCapture();
         // The device may have been turned while this generation was being bound.
         requestGeometryCheck();
+        // Last, when everything above has seen the first frame: whoever owns recordings is told
+        // that its generation shows frames, or that the idle preview is back.
+        Bound ready = current;
+        RecordingListener recordings = recordingListener;
+        if (recordings != null && !closed && ready != null && evidence.isCurrent(token) && isPreviewReady()) {
+            if (ready.recordingId != 0L) {
+                if (recordingClaim == ready.recordingId) {
+                    recordings.onRecordingSetReady(this, ready.recordingId);
+                }
+            } else if (hostResumed) {
+                recordings.onIdlePreviewReady(this);
+            }
+        }
     }
 
     /** The deadline of a waiting call has passed: the generation gives its camera back and the call is rejected. */
@@ -2118,6 +2310,19 @@ final class CameraXPreviewSession {
         if (g.failed || !hostResumed || evidence.isFailed()) {
             return;
         }
+        if (g.recordingId != 0L) {
+            if (recordingClaim == g.recordingId) {
+                // The geometry of a recording is the one it was bound with, until it ends: nothing
+                // is rebound for a turn or a resize. The preview is kept upright; what is recorded
+                // keeps its framing and its orientation.
+                followDisplayWhileRecording(g);
+            } else {
+                // The recording is over and its generation is still bound: a capture was in
+                // flight when it ended, and the idle use cases waited for it.
+                restoreIdleUseCases();
+            }
+            return;
+        }
         int width = container.getWidth();
         int height = container.getHeight();
         if (width < 1 || height < 1) {
@@ -2216,6 +2421,22 @@ final class CameraXPreviewSession {
             // like the bridge, therefore has to do what the bridge does and not call here.
             reportCaptureError(CaptureCoordinator.ERROR_CAPTURE_IN_PROGRESS);
             return;
+        }
+        final Bound recording = current;
+        if (
+            recording != null &&
+            recording.recordingId != 0L &&
+            !captureCoordinator.isCaptureInProgress() &&
+            captureCoordinator.checkCanCapture(hasCamera(), isPreviewReady(), hostResumed) == null
+        ) {
+            // A call that would be admitted, on the generation of a recording. Every other one is
+            // refused below with the reason it has always been refused with. This one is told now,
+            // and not after a wait for the flash or the camera; shoot() asks again.
+            String refusal = refusalWhileRecording(recording);
+            if (refusal != null) {
+                reportCaptureError(refusal);
+                return;
+            }
         }
         if (
             flash.isChangePending() &&
@@ -2420,6 +2641,11 @@ final class CameraXPreviewSession {
      * what is bound then, or raises the requirement like any first request.
      */
     private boolean needsLargerStillStream(Bound g, StillCaptureOptions options) {
+        if (g != null && g.recordingId != 0L) {
+            // Nothing is rebound under a recording. The picture is the visible part of the still
+            // stream that is bound, as it is; the session's requirement is neither used nor raised.
+            return false;
+        }
         int[] box = StillSizePolicy.requestBox(options.width, options.height);
         ResolutionInfo info = g != null && g.capture != null ? g.capture.getResolutionInfo() : null;
         if (box == null || info == null) {
@@ -2550,12 +2776,41 @@ final class CameraXPreviewSession {
     }
 
     /**
+     * @return why no picture can be taken on {@code g} while it records - it has no still use case,
+     *         or what it was bound with is not what is shown any more - or null when one can, or
+     *         when {@code g} is not the generation of a recording
+     */
+    private String refusalWhileRecording(Bound g) {
+        if (g == null || g.recordingId == 0L) {
+            return null;
+        }
+        if (g.capture == null) {
+            return ERROR_CAPTURE_WHILE_RECORDING_UNAVAILABLE;
+        }
+        return isGeometryStale(g) ? ERROR_CAPTURE_GEOMETRY_CHANGED : null;
+    }
+
+    /**
      * Admits and starts a capture on the current generation.
      *
      * @param waitedForStillStreamMs how long the call was parked before, or -1
      */
     private void shoot(final StillCaptureOptions options, long waitedForStillStreamMs) {
         final Bound g = current;
+        // The recording's generation is never bound again for a turn or another rectangle, so a
+        // call that waited - for the flash, for the torch or the zoom - may find it as it was and
+        // the view port changed. From this check to the shutter nothing else runs on this thread. A
+        // picture that was asked of the camera before a change is not affected by it.
+        String refusal =
+            captureCoordinator.checkCanCapture(hasCamera(), isPreviewReady(), hostResumed) == null ? refusalWhileRecording(g) : null;
+        if (refusal != null) {
+            event("capture refused before the shutter on g" + g.id.generation + ": " + refusal);
+            reportCaptureError(refusal);
+            // The call may have waited, and what was put off until its end - the idle use cases,
+            // when the recording ended meanwhile - has to be done now.
+            afterCapture();
+            return;
+        }
         final long token = captureCoordinator.beginCapture(hasCamera(), isPreviewReady(), hostResumed, this::reportCaptureError);
         if (token == CaptureCoordinator.NO_CAPTURE) {
             return;
@@ -3524,11 +3779,14 @@ final class CameraXPreviewSession {
      * from {@link StillStreamSelection} for the session's requirement as it is now. Without a
      * requirement that is the order above. What the camera offered is kept by the filter, where the
      * generation reads it, so that a later capture can tell whether a rebind would give it more.
+     *
+     * @param forRequirement false for the still stream of a recording, which is the default one
+     *        whatever the session's requirement is
      */
-    private ResolutionSelector stillSelectorFor(Bound g, boolean wide, int rectangleWidth, int rectangleHeight) {
-        g.required = stillRequirement.boxes();
-        g.requiredLong = stillRequirement.getLongEdge();
-        g.requiredShort = stillRequirement.getShortEdge();
+    private ResolutionSelector stillSelectorFor(Bound g, boolean wide, int rectangleWidth, int rectangleHeight, boolean forRequirement) {
+        g.required = forRequirement ? stillRequirement.boxes() : new int[0][];
+        g.requiredLong = forRequirement ? stillRequirement.getLongEdge() : 0;
+        g.requiredShort = forRequirement ? stillRequirement.getShortEdge() : 0;
         if (g.stillFilter != null) {
             // An earlier attempt to bind this generation: its use case is not used again.
             g.stillFilter.detach();
@@ -3686,6 +3944,408 @@ final class CameraXPreviewSession {
         );
     }
 
+    // ------------------------------------------------------------------ recording
+
+    /** Who is told about recordings. Set before the session is started; null when nobody records. */
+    void setRecordingListener(RecordingListener listener) {
+        this.recordingListener = listener;
+    }
+
+    private static final Quality[] VIDEO_QUALITIES = { Quality.UHD, Quality.FHD, Quality.HD, Quality.SD };
+    private static final String[] VIDEO_QUALITY_NAMES = { "UHD", "FHD", "HD", "SD" };
+
+    /**
+     * The recording qualities in the order they are tried: the highest the camera has first, as
+     * the profile {@code CamcorderProfile.QUALITY_HIGH} was the first choice of the Camera1
+     * backend, and whatever is nearest when the camera has none of the four. No resolution is
+     * named: CameraX takes the first of these that the camera can run next to the other use cases.
+     */
+    static QualitySelector videoQualitySelector() {
+        return QualitySelector.fromOrderedList(Arrays.asList(VIDEO_QUALITIES), FallbackStrategy.lowerQualityOrHigherThan(Quality.SD));
+    }
+
+    @Override
+    public String notReadyToRecord() {
+        checkMainThread();
+        Bound g = current;
+        boolean ready = !closed && hostResumed && g != null && g.bound && !g.failed && g.recordingId == 0L && isPreviewReady();
+        return ready ? null : ERROR_PREVIEW_NOT_READY;
+    }
+
+    /**
+     * A recording replaces the generation that is bound, and with it whatever that generation is
+     * doing. Whoever was first keeps the camera: the recording is turned away, and the picture, the
+     * sample or the flash mode change goes on as if it had not been asked for.
+     */
+    @Override
+    public String busy() {
+        checkMainThread();
+        if (isCaptureBusy()) {
+            return ERROR_RECORD_WHILE_CAPTURE;
+        }
+        if (sampleGate.isInFlight()) {
+            return ERROR_RECORD_WHILE_SAMPLE;
+        }
+        if (flash.isChangePending()) {
+            return ERROR_RECORD_WHILE_FLASH;
+        }
+        return null;
+    }
+
+    @Override
+    public boolean isAudioDisabled() {
+        return config.disableAudio;
+    }
+
+    /**
+     * Begins the generation of the recording {@code id}: the idle use cases are unbound and the
+     * recording ones bound in the same step. Its first frame is reported through
+     * {@link RecordingListener#onRecordingSetReady}; a bind that fails on both steps of its ladder
+     * through {@link RecordingListener#onRecordingSetFailed}, after the idle use cases have been
+     * bound again.
+     */
+    @Override
+    public void bindRecordingSet(long id) {
+        checkMainThread();
+        Bound previous = current;
+        if (previous == null || notReadyToRecord() != null) {
+            throw new IllegalStateException(ERROR_PREVIEW_NOT_READY);
+        }
+        recordingClaim = id;
+        idleStepBeforeRecording = previous.firstStep.isRecording() ? BindLadder.Configuration.I0 : previous.firstStep;
+        event("recording #" + id + ": binding the recording use cases");
+        Bound next = openGeneration(GenerationEvidence.Reason.RECORDING);
+        next.recordingId = id;
+        next.firstStep = BindLadder.Configuration.R0;
+        pump();
+    }
+
+    /** Neither step of the recording ladder could be bound: the idle use cases first, then the news. */
+    private void onRecordingSetNotBound(Bound g, String failure) {
+        long id = g.recordingId;
+        Log.w(TAG, "the recording use cases of recording #" + id + " could not be bound: " + failure);
+        event("recording #" + id + ": no recording use cases could be bound");
+        if (recordingClaim == id) {
+            recordingClaim = 0L;
+        }
+        Bound idle = openGeneration(GenerationEvidence.Reason.RECORDING_END);
+        idle.firstStep = idleStepBeforeRecording;
+        pump();
+        if (recordingListener != null) {
+            recordingListener.onRecordingSetFailed(this, id, ERROR_RECORDING_SET_PREFIX + failure);
+        }
+    }
+
+    /**
+     * Prepares the recorder of the recording generation, gives it its audio and starts it. The
+     * three steps are one for the caller, which guards this call: whatever one of them throws -
+     * the microphone permission taken away since it was checked, a recorder that is already
+     * recording or has no audio - leaves nothing recording and is the caller's to report.
+     */
+    @SuppressLint("MissingPermission") // Checked by the controller before it gets here; a revocation in between throws, which is handled.
+    @Override
+    public RecordingController.Handle startRecorder(long id, java.io.File output, long durationLimitMs, boolean audio) {
+        checkMainThread();
+        final Bound g = current;
+        final RecordingListener recordings = recordingListener;
+        if (
+            closed || recordings == null || g == null || g.video == null || g.recordingId != id || !g.bound || g.failed || !isPreviewReady()
+        ) {
+            throw new IllegalStateException(ERROR_RECORDING_NOT_BOUND);
+        }
+        FileOutputOptions.Builder options = new FileOutputOptions.Builder(output);
+        if (durationLimitMs > 0L) {
+            options.setDurationLimitMillis(durationLimitMs);
+        }
+        PendingRecording pending = g.video.getOutput().prepareRecording(activity.getApplicationContext(), options.build());
+        if (audio) {
+            pending = hooks.enableAudio(pending);
+        }
+        final Recording recording = hooks.startRecording(pending, mainExecutor, new RecorderEventRelay(id, output.getName(), recordings));
+        if (recording == null) {
+            throw new IllegalStateException("the recorder returned no recording");
+        }
+        event(
+            "recorder started for recording #" +
+                id +
+                " on g" +
+                g.id.generation +
+                " audio=" +
+                audio +
+                " limitMs=" +
+                durationLimitMs +
+                " file=" +
+                output.getName()
+        );
+        return new RecordingController.Handle() {
+            @Override
+            public void stop() {
+                recording.stop();
+            }
+
+            @Override
+            public void close() {
+                recording.close();
+            }
+        };
+    }
+
+    /**
+     * Passes the events of one recording on, by its id. It holds nothing of the session: the
+     * recorder keeps its listener until the file is finished, and that can be after the session,
+     * and the activity it belongs to, are gone.
+     */
+    static final class RecorderEventRelay implements Consumer<VideoRecordEvent> {
+
+        private final long id;
+        private final String fileName;
+        private final RecordingListener recordings;
+
+        RecorderEventRelay(long id, String fileName, RecordingListener recordings) {
+            this.id = id;
+            this.fileName = fileName;
+            this.recordings = recordings;
+        }
+
+        @Override
+        public void accept(VideoRecordEvent event) {
+            if (event instanceof VideoRecordEvent.Start) {
+                Log.i(TAG, "recorder: Start of recording #" + id);
+                recordings.onRecorderStarted(id);
+            } else if (event instanceof VideoRecordEvent.Finalize) {
+                VideoRecordEvent.Finalize end = (VideoRecordEvent.Finalize) event;
+                RecordingStats stats = end.getRecordingStats();
+                AudioStats audio = stats.getAudioStats();
+                Throwable cause = end.getCause();
+                Log.i(
+                    TAG,
+                    "recorder: Finalize of recording #" +
+                        id +
+                        " error=" +
+                        RecordingResult.nameOf(end.getError()) +
+                        (cause != null ? " cause=" + CaptureCoordinator.describe(cause) : "") +
+                        (audio.getErrorCause() != null ? " audioCause=" + CaptureCoordinator.describe(audio.getErrorCause()) : "") +
+                        " durationMs=" +
+                        TimeUnit.NANOSECONDS.toMillis(stats.getRecordedDurationNanos()) +
+                        " bytes=" +
+                        stats.getNumBytesRecorded() +
+                        " audioState=" +
+                        audio.getAudioState() +
+                        " file=" +
+                        fileName
+                );
+                recordings.onRecorderFinalized(id, end.getError(), audio.getAudioState());
+            }
+        }
+    }
+
+    /**
+     * The recorder of {@code id} said {@code Start}. With {@code withFlash} the torch is lit as
+     * the recording's light - not as the session's flash mode, which stays what it is:
+     *
+     * <ul>
+     *   <li>only on a lens that has a flash unit, and only on the recording's own generation;
+     *   <li>not when the torch is the flash mode already: it is lit, or being lit again, and it is
+     *       not the recording's to put out;
+     *   <li>not while a flash mode change is in flight: the request that is waited for is the
+     *       caller's, and a second one would make the camera fail the first.
+     * </ul>
+     *
+     * Nobody waits for the camera's answer and a recording does not fail for its light. A late
+     * answer lights nothing: it is only written down.
+     *
+     * <p>The two are kept apart while the recording runs as well. A {@code setFlashMode()} from one
+     * still mode to another, or to the one that is set already, is about the pictures: it asks the
+     * camera for nothing, and the recording's light stays as it is - on its way or lit - also for
+     * {@code off}. {@code torch} makes the lamp the session's: it stays lit after the recording.
+     * Leaving {@code torch} puts the lamp out, and the recording goes on without it. Apart from
+     * that, what ends the recording's light is the end of the recording.
+     */
+    @Override
+    public void onRecordingStarted(final long id, boolean withFlash) {
+        checkMainThread();
+        final Bound g = current;
+        if (!withFlash || closed || recordingClaim != id) {
+            return;
+        }
+        if (g == null || g.recordingId != id || g.camera == null || g.failed) {
+            event("recording #" + id + ": no light, its generation is gone");
+            return;
+        }
+        if (!flash.hasFlashUnit()) {
+            event("recording #" + id + ": no light, this lens has no flash unit");
+            return;
+        }
+        if (flash.applied() == FlashControl.Mode.TORCH) {
+            event("recording #" + id + ": the torch is the flash mode already");
+            return;
+        }
+        if (flash.isChangePending()) {
+            event("recording #" + id + ": no light, a flash mode change is in flight");
+            return;
+        }
+        final ListenableFuture<Void> answer;
+        try {
+            answer = hooks.enableTorch(g.camera.getCameraControl(), true);
+        } catch (RuntimeException exception) {
+            Log.w(TAG, "the light of recording #" + id + " could not be asked for: " + CaptureCoordinator.describe(exception));
+            return;
+        }
+        recordingLight = g;
+        event("recording #" + id + ": light requested on g" + g.id.generation);
+        if (answer != null) {
+            answer.addListener(
+                () -> {
+                    String failure = failureOf(answer);
+                    Log.i(TAG, "the light of recording #" + id + (failure == null ? " is lit" : " was not lit: " + failure));
+                },
+                mainExecutor
+            );
+        }
+    }
+
+    /**
+     * The recording {@code id} is over, whichever way it ended. Its light is put out, and the idle
+     * use cases are bound again when its generation is still the current one of a session that is
+     * live and resumed - with the rectangle and the rotation that are current now, which is where
+     * a turn made during the recording takes effect. Otherwise nothing is bound here: a resume
+     * binds the idle use cases, and a stopped session has none.
+     *
+     * @return true when the idle preview of this session is on its way - bound here, or by a resume
+     *         that came before the recorder had finished - and does not show frames yet. Whoever
+     *         owns the recording is then told by {@link RecordingListener#onIdlePreviewReady} or
+     *         {@link RecordingListener#onPreviewFailed}, unless a pause or a stop comes first
+     */
+    @Override
+    public boolean onRecordingEnded(long id) {
+        checkMainThread();
+        if (recordingClaim != id) {
+            return false;
+        }
+        recordingClaim = 0L;
+        Bound g = current;
+        Bound lit = recordingLight;
+        recordingLight = null;
+        if (lit != null && lit == g && g.camera != null && flash.applied() != FlashControl.Mode.TORCH && !flash.isChangePending()) {
+            // Lit by this recording, on the camera that is still bound, and nobody has made the
+            // torch the flash mode since: it goes out. A torch that the caller asked for stays.
+            try {
+                hooks.enableTorch(g.camera.getCameraControl(), false);
+                event("recording #" + id + ": light released on g" + g.id.generation);
+            } catch (RuntimeException exception) {
+                Log.w(TAG, "the light of recording #" + id + " could not be released: " + CaptureCoordinator.describe(exception));
+            }
+        }
+        if (closed || g == null || g.failed || !hostResumed || evidence.isFailed()) {
+            return false;
+        }
+        if (g.recordingId != id) {
+            // Another generation is current already: the idle one that a resume bound while the
+            // recorder was still finishing, for instance. Nothing is bound for it a second time.
+            return g.recordingId == 0L && !isPreviewReady();
+        }
+        return restoreIdleUseCases();
+    }
+
+    /**
+     * Replaces the generation of a recording that is over with an idle one, after a capture in flight.
+     *
+     * @return true when the idle generation was opened here; false when that waits for a capture
+     */
+    private boolean restoreIdleUseCases() {
+        if (isCaptureBusy()) {
+            // As for a change of the view port: the capture keeps the generation it was accepted
+            // on, and the geometry check that follows it gets here again.
+            geometryChangedDuringCapture = true;
+            event("idle use cases deferred: a capture is in flight");
+            return false;
+        }
+        event("recording ended: binding the idle use cases");
+        Bound idle = openGeneration(GenerationEvidence.Reason.RECORDING_END);
+        idle.firstStep = idleStepBeforeRecording;
+        pump();
+        return true;
+    }
+
+    /** Keeps the preview of a recording generation upright; nothing else of the generation changes. */
+    private void followDisplayWhileRecording(Bound g) {
+        int rotation = displayRotation();
+        if (g.preview != null && rotation != g.previewRotation) {
+            g.preview.setTargetRotation(rotation);
+            g.previewRotation = rotation;
+            event(
+                "recording #" +
+                    g.recordingId +
+                    ": the preview follows the display to rotation " +
+                    rotation +
+                    ", the recording keeps " +
+                    g.rotation
+            );
+        }
+    }
+
+    /** @return true when the rectangle's shape or the display rotation is not what {@code g} was bound with */
+    private boolean isGeometryStale(Bound g) {
+        int width = container.getWidth();
+        int height = container.getHeight();
+        if (width < 1 || height < 1) {
+            return true;
+        }
+        return (long) width * g.height != (long) height * g.width || displayRotation() != g.rotation;
+    }
+
+    private static String qualityNameOf(Bound g, Size resolution) {
+        if (g.camera == null || resolution == null) {
+            return null;
+        }
+        for (int i = 0; i < VIDEO_QUALITIES.length; i++) {
+            if (resolution.equals(QualitySelector.getResolution(g.camera.getCameraInfo(), VIDEO_QUALITIES[i]))) {
+                return VIDEO_QUALITY_NAMES[i];
+            }
+        }
+        return "other";
+    }
+
+    private String describeRecordingSet(Bound g) {
+        ResolutionInfo video = g.video != null ? g.video.getResolutionInfo() : null;
+        ResolutionInfo still = g.capture != null ? g.capture.getResolutionInfo() : null;
+        StringBuilder offered = new StringBuilder();
+        if (g.camera != null) {
+            for (int i = 0; i < VIDEO_QUALITIES.length; i++) {
+                Size size = QualitySelector.getResolution(g.camera.getCameraInfo(), VIDEO_QUALITIES[i]);
+                if (size != null) {
+                    offered.append(offered.length() > 0 ? "," : "").append(VIDEO_QUALITY_NAMES[i]).append(':').append(size);
+                }
+            }
+        }
+        return (
+            "g=" +
+            g.id.generation +
+            " recording=" +
+            g.recordingId +
+            " configuration=" +
+            g.configuration +
+            " video=" +
+            (video != null ? video.getResolution() : null) +
+            " videoCrop=" +
+            flat(video != null ? video.getCropRect() : null) +
+            " videoRotationDegrees=" +
+            (video != null ? video.getRotationDegrees() : -1) +
+            " quality=" +
+            (video != null ? qualityNameOf(g, video.getResolution()) : null) +
+            " qualitiesOffered=" +
+            (offered.length() > 0 ? offered : "none") +
+            " still=" +
+            (still != null ? still.getResolution() : null) +
+            " R=" +
+            g.width +
+            "x" +
+            g.height +
+            " rotation=" +
+            g.rotation
+        );
+    }
+
     // ------------------------------------------------------------------ diagnostics
 
     /** @return a copy of what is bound now */
@@ -3726,9 +4386,23 @@ final class CameraXPreviewSession {
         snapshot.captureWaitsForControls = parkedCapture != null && parkedCapture.waitsForControls;
         snapshot.shutterCalls = shutterCallCount.get();
         snapshot.torchLight = flash.light().name();
+        snapshot.recordingClaim = recordingClaim;
         Bound g = current;
         if (g == null) {
             return snapshot;
+        }
+        snapshot.recordingGeneration = g.recordingId;
+        snapshot.recordingLight = recordingLight == g;
+        snapshot.geometryStale = g.recordingId != 0L && g.bound && !g.failed && isGeometryStale(g);
+        if (g.video != null) {
+            snapshot.videoTargetRotation = g.video.getTargetRotation();
+            ResolutionInfo video = g.video.getResolutionInfo();
+            if (video != null) {
+                snapshot.videoResolution = video.getResolution();
+                snapshot.videoCrop = video.getCropRect();
+                snapshot.videoRotationDegrees = video.getRotationDegrees();
+                snapshot.videoQuality = qualityNameOf(g, video.getResolution());
+            }
         }
         snapshot.boundRequirementLong = g.requiredLong;
         snapshot.boundRequirementShort = g.requiredShort;
@@ -3971,7 +4645,7 @@ final class CameraXPreviewSession {
      */
     private void releaseTorchForTeardown(Bound g) {
         // Lit, being lit again, or asked for by a request nobody knows the outcome of.
-        if (g != null && g.camera != null && flash.mayBeLit()) {
+        if (g != null && g.camera != null && (flash.mayBeLit() || recordingLight == g)) {
             releaseTorch(g);
         }
     }

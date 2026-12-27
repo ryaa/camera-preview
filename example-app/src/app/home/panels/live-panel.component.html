@@ -174,7 +174,7 @@
 <section class="cph-section">
   <h2 class="cph-h">
     Recording <app-support-badge item="startRecordVideo" [showNote]="false" />
-    <span class="cph-tag">{{ harness.recording() }}</span>
+    <span class="cph-tag" data-testid="record-state">{{ harness.recording() }}</span>
   </h2>
   <div class="cph-grid">
     <div class="cph-cell">
@@ -250,13 +250,26 @@
       Stop recording
     </button>
   </div>
-  <p class="cph-hint">
-    Recording opens the microphone unless audio is disabled on platforms that honour it. The plugin does not ask for
-    the permission, so grant it first.
-  </p>
-  <button type="button" class="cph-btn" data-testid="request-microphone" (click)="requestMicrophone()">
-    Request microphone permission
-  </button>
+  @if (uncollectedText(); as text) {
+    <p class="cph-warn" aria-live="polite" data-testid="record-uncollected">{{ text }}</p>
+  }
+  @if (harness.platform === 'android') {
+    <p class="cph-hint" data-testid="record-audio">{{ audioText() }}</p>
+    <p class="cph-hint">
+      startRecordVideo() resolves when the recorder has started, and rejects with the reason when it has not. A
+      recording also ends by itself: at maxDuration, when the app is paused, when the preview is stopped. The plugin
+      then keeps what it left, a file or an error, until Stop recording collects it, once; no preview has to be running
+      for that. Starting another recording gives up a result that was not collected.
+    </p>
+  } @else {
+    <p class="cph-hint">
+      Recording opens the microphone unless audio is disabled on platforms that honour it. The plugin does not ask for
+      the permission, so grant it first.
+    </p>
+    <button type="button" class="cph-btn" data-testid="request-microphone" (click)="requestMicrophone()">
+      Request microphone permission
+    </button>
+  }
 </section>
 
 <section class="cph-section">
@@ -299,6 +312,14 @@
       Deny it twice: the prompt stops appearing. Re-enable the permission in the system settings (or
       <code>adb shell pm revoke</code> / <code>pm grant</code>), then press Start again without relaunching.
     </li>
-    <li>The same applies to the microphone for recording.</li>
+    @if (harness.platform === 'android') {
+      <li>
+        The microphone is asked for by the plugin, at the first startRecordVideo() that records audio and at no other
+        time. Deny it: startRecordVideo() should reject with a permission message and the preview should keep running.
+        A preview started with disableAudio true records without asking.
+      </li>
+    } @else {
+      <li>The same applies to the microphone for recording.</li>
+    }
   </ol>
 </section>

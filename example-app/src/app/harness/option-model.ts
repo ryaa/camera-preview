@@ -79,7 +79,11 @@ export interface OpacityForm {
 
 /**
  * `startRecordVideo()` is declared as taking `CameraPreviewOptions`, but the Android implementation
- * also reads two undeclared keys. They are typed here instead of being smuggled through a cast.
+ * also reads two undeclared keys: `withFlash` lights the torch for the length of the recording, and
+ * `maxDuration` is a limit in milliseconds (0 or omitted for none) at which the recording ends by
+ * itself. They are typed here instead of being smuggled through a cast. Of the declared keys Android
+ * accepts `position`, `width` and `height` and uses none: it records the lens in use and the preview
+ * rectangle.
  */
 export type RecordVideoOptions = CameraPreviewOptions & {
   withFlash?: boolean;

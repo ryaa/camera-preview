@@ -68,11 +68,20 @@ class GenerationEvidence {
          * The analysis stream never delivered a frame to a sample that waited for one; the reduced
          * set is bound, and samples are taken from the preview view.
          */
-        SAMPLE_SOURCE;
+        SAMPLE_SOURCE,
+        /**
+         * A recording was accepted on a ready preview: the use cases it needs are bound in place of
+         * the idle ones. The recording's own deadline bounds the wait for their first frame, and
+         * ends it by binding the idle use cases again - a recording that cannot begin does not
+         * make the preview fail - so no recovery wait is armed for this generation.
+         */
+        RECORDING,
+        /** A recording ended, whichever way: the idle use cases are bound again. */
+        RECORDING_END;
 
         /** @return true when the plugin replaces a session for a reason the caller did not cause */
         boolean isInternalReplacement() {
-            return this == VIEWPORT || this == FALLBACK || this == STILL_STREAM || this == SAMPLE_SOURCE;
+            return this == VIEWPORT || this == FALLBACK || this == STILL_STREAM || this == SAMPLE_SOURCE || this == RECORDING_END;
         }
     }
 

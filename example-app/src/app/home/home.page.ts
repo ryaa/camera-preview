@@ -103,7 +103,11 @@ export class HomePage implements AfterViewInit, OnDestroy, ViewWillLeave {
     this.measure();
 
     this.listeners.push(
-      App.addListener('pause', () => this.harness.lifecycle('app: pause')),
+      App.addListener('pause', () => {
+        this.harness.lifecycle('app: pause');
+        // A pause ends a recording on Android; the harness has to know that it is over.
+        this.harness.appPaused();
+      }),
       App.addListener('resume', () => this.harness.lifecycle('app: resume')),
       App.addListener('appStateChange', ({ isActive }) =>
         this.harness.lifecycle(`app: ${isActive ? 'active' : 'inactive'}`),

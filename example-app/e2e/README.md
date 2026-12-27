@@ -7,7 +7,7 @@ They need Node 22 or newer and nothing else: no test framework and no extra pack
 | Script | Target | What it is evidence of |
 |---|---|---|
 | `android-baseline.mjs` | Android emulator or device, over `adb` and the WebView's DevTools socket | What the plugin's Android backend does: every method and option, geometry measured from screenshots, concurrency, lifecycle, permissions, recording |
-| `android-camerax.mjs` | The same | What the CameraX backend promises beyond the recorded baseline: capture shape, size and quality arguments, EXIF, rotation, the selected streams, a burst |
+| `android-camerax.mjs` | The same | What the CameraX backend promises beyond the recorded baseline: capture shape, size and quality arguments, EXIF, rotation, the selected streams, a burst, and video recording — the files, how often each call was settled, the microphone dialog |
 | `web-smoke.mjs` | Headless Chrome with a fake camera | The shared example app and the web implementation |
 | `ios-smoke.mjs` | iOS simulator (no camera) | The example app builds, launches and renders on iOS, and every call settles or is reported as unsettled |
 
@@ -85,8 +85,9 @@ A snapshot is written only on request:
   reference. A check that is expected to be blocked on a device (for example `I/default-is-rear`
   where both cameras look alike) can be named with `--accept`.
 
-Cases `T` and `U` revoke permissions, which restarts the app; `R3` and `U` are expected to end the app
-process with the current backend, and the run relaunches it. Cases `S` and `V` turn the display with
+Cases `T` and `U` revoke permissions, which restarts the app; `R3` and `U` ended the app process
+with the Camera1 backend the snapshots were recorded with, and the run relaunches it when that
+happens. The `R` cases grant the microphone permission and leave it granted. Cases `S` and `V` turn the display with
 `settings put system user_rotation` and turn it back.
 
 Case `R2` asserts that a recording limited with `maxDuration: 1500` lasts between 1.0 and 2.5 s
@@ -110,12 +111,12 @@ The snapshots under `e2e/baseline/` describe the Camera1 backend. A replacement 
 to pass by re-recording them. It is run with an expected-change manifest:
 
 ```sh
-node e2e/android-baseline.mjs --expected-changes e2e/expected-changes/android-camerax-stage3b.json
+node e2e/android-baseline.mjs --expected-changes e2e/expected-changes/android-camerax-stage3c.json
 ```
 
 The manifest lists every difference the backend is meant to show, each under the decision or
-correction it implements: pattern rules for what is the same on every device (for example the fixed
-rejection of a method the migration has not reached yet) and, per device configuration, the exact old
+correction it implements: pattern rules for what is the same on every device (for example the message
+a call made during a recording is rejected with) and, per device configuration, the exact old
 and new value of each path that changes (picture sizes, mostly). A rule names the case or the call it
 is about and the exact new value: an error is accepted only on the path of the method that was called
 and only with that method's own message. A rule whose path begins with a wildcard is refused, because
@@ -129,7 +130,8 @@ The run then sorts what it saw:
 
 `expected-changes.md` in the output folder shows the totals per decision first and then every single
 item. Decisions listed as `temporary` in the manifest are limitations of an intermediate migration
-stage; the stage that removes a limitation removes its entries. A run with a manifest never writes a
+stage; the stage that removes a limitation removes its entries. The stage 3C manifest has none:
+every method is implemented, and no rule accepts a method that is turned away as unavailable. A run with a manifest never writes a
 snapshot, and `--record` / `--extend` are refused together with it. If the manifest names a
 `backendMarker`, the run also checks that the device log contains it, so that a run cannot be judged
 with the manifest of a backend that was not the one installed.
@@ -409,6 +411,95 @@ WebView, in its set-up, in the rotation wait of `host-state` and before a tap an
 instance must not carry out a single command. Loss of a device is only ever simulated; these tests
 cannot reach a real one.
 
+### Video recording
+
+Thirteen cases record with the real plugin calls and judge what came of it (`--only recording` runs
+the first; the others are `recording-silent`, `recording-limit`, `recording-preview-stop`,
+`recording-home`, `recording-rotation`, `recording-square`, `recording-cycles`,
+`recording-permission`, `recording-permission-overlap`, `recording-lost-file`,
+`recording-undeclared` and `recording-ui`).
+
+- **A path is not a recording.** The file is pulled from the device and read track by track
+  (`describeMp4` in `lib/image-info.mjs`: codec, coded size, samples, duration, the rotation a
+  player has to apply), and it is played where the app would play it, in the WebView
+  (`lib/video-playback.mjs`): the size it plays at, frames as pixels that are a picture and not one
+  colour, and a clock that moves. A recording with sound has to have an audio track with samples; a
+  silent one (`disableAudio`) must have none. With the test scene (see "Picture content") a decoded
+  frame is compared with a screenshot of the preview taken *during* the recording, and with a
+  still taken during it, mark by mark; the front lens is compared mirrored.
+- **Each call is settled once, natively.** The backend logs every settlement it makes. The run
+  keeps a ledger of the calls it made and what the page saw, reads the log of the same stretch
+  (`lib/recording.mjs`) and compares the two: a start resolved or rejected once and with the same
+  message, one Start event, one Finalize, one end, a stop that resolved the file the recorder
+  wrote, and no file handed out twice. A second settlement the page cannot see fails the case.
+- **The camera is usable when the stop has answered** (`recording/capture-at-once`): a `capture()`
+  made as soon as `stopRecordVideo()` has resolved is served, as with Camera1. The backend answers
+  the stop call when the idle use cases show frames again, not before.
+- **A recording that ends by itself** (`recording-limit`, `maxDuration: 1500`): after more than
+  4 s without `stopRecordVideo()` the preview has to be ready again, with a valid sample and a
+  valid still and no restart; then the file is collected once (1.0 to 2.5 s long) and the next
+  `stopRecordVideo()` has to reject.
+- **Stopping the preview, Home and back, turning the device** each during a recording: the file is
+  still obtained afterwards, exactly once. A turn of the device does not change a recording that
+  is running; `capture()` is rejected until it ends, and the preview is bound for the new geometry
+  then.
+- **`recording-square`** records from a rectangle for which the camera's still and preview streams
+  are 4:3 and the video stream is 16:9. The still and the preview during the recording have to
+  agree. Whether the file shows the same part of the scene depends on where the camera cuts its
+  16:9 stream from its sensor image; the emulator's camera does not cut it from the centre, so
+  that comparison is measured and reported as skipped there, with the measured offset, instead of
+  being passed or failed.
+- **`recording-cycles`** makes two recordings to warm up and ten more, and compares the threads,
+  the open descriptors and the camera clients of the app's process before and after. The plugin's
+  own are judged strictly (`no-growth`): no growing threads, fewer than one descriptor a recording,
+  no camera client left. The platform's video encoder leaves something behind in the process of
+  whoever uses it, on every emulator image this was run on: one encoder thread for each recording
+  (`C2OMXNode`, or `C2NodeImpl` on newer images), its `sync_file` descriptors, the shared memory
+  of its buffer queues and, on some images, an emulator pipe for each thread. `encoder-threads`
+  counts those by kind and reports them separately as a named change (P1), and only when they
+  belong together: at least one such thread and at most one for each recording, and no more of the
+  rest than those threads account for. Descriptors or mapped queues that grow without the threads,
+  or beyond them, fail the check and are named.
+- **`recording-cycles/recorders-released`** follows every recorder of the case through the device
+  log, from the encoder CameraX created to the line that says it can be released, with a snapshot of
+  the process after each recording. It tells three things apart: a recorder whose release was not
+  seen in the log and whose encoder, audio source and buffers are still in the process (fails), one
+  whose release was not seen but that left nothing measurable (fails too, and says so), and one that
+  was never finalised because the process ended. The same count is made over the log of the whole
+  run and noted at its end (`recorders in this run's log: …`), for recordings of every other case. A
+  recorder without a release has been seen now and then on a busy machine (finding P4); it is an
+  open risk, not an accepted difference, and no rule excuses it.
+- **`recording-lost-file`** empties a finished recording in the app's cache before it is collected,
+  as the system may do to any file there: `stopRecordVideo()` has to reject once instead of
+  resolving a path to nothing, and the next recording has to work.
+- **`recording-permission`** takes the microphone permission away and lets the plugin ask: it
+  answers the system's own dialog once with "Don't allow" and once with "While using the app",
+  makes other calls while the dialog is up, and checks that a denial leaves the preview and the
+  next recording usable. It grants nothing in advance and uses no WebView helper. An answer in
+  the dialog marks the permission (`USER_SET`, and `USER_FIXED` after a second denial), and the
+  run takes the mark back with `pm clear-permission-flags`. An image without that command - the
+  API 32 image is one - could not be put back, so the case is reported as not run there, with
+  that reason, and the dialog is not answered.
+- **`recording-permission-overlap`** cancels a start while its microphone request is on its way and
+  makes another start right behind it. The system has one permission dialog at a time, so the
+  second start waits for the answer to the first request: "Don't allow" is not taken for its own
+  answer - it asks again - and "While using the app" serves it without another dialog. It needs
+  the same `pm` commands as `recording-permission`.
+- **`recording-undeclared`** needs a build of the app without `RECORD_AUDIO` in its manifest and
+  is skipped on any other.
+- **`recording-ui`** uses the page's own buttons: record, stop, play the result, collect a
+  recording that ended by itself, collect one after the preview was stopped, and record again
+  after a start that failed.
+
+The run reads the app's microphone permission before it changes it (`lib/microphone.mjs`), and
+puts it back at the end like the rotation settings and the camera app-op, and reads it again:
+granted or not, and with exactly the marks of answered dialogs it had (`USER_SET`, `USER_FIXED`).
+Taking the permission away does not touch those marks. Only the cases that need the dialog to be
+shown clear them, and only where `pm` can also bring them back; anywhere else the case is reported
+as not run, with the reason, before anything is changed. `pm revoke` ends the app's process, so the
+cases that revoke start the app again. Emulators for these runs are started with `-no-audio`; what is
+recorded as sound is the emulator's silence, never the host's microphone.
+
 ### Picture content: the test scene
 
 A photo can have exactly the right dimensions and still show the wrong part of the frame, or show it
@@ -552,8 +643,10 @@ zoom check out (`zoom-reading`, `zoom-plan`), the verdicts on a failed start and
 `stop()` (`host-contract`), which device a run may work on and that every adb command stays on it
 and on the instance it was pinned to (`target`, `adb-routing`, `camerax-runner-target`,
 `camerax-runner-instance`), which device may be given a fault and how the camera app-op is put back
-(`camera-refusal`), the rotation settings (`rotation`), and the clean-up registry, with real
-signals sent to a child process (`cleanup`). `camerax-runner-pinch` lets the real runner run
+(`camera-refusal`), the rotation settings (`rotation`), the clean-up registry, with real
+signals sent to a child process (`cleanup`), what a recorded file is and how the microphone
+permission is changed and put back (`recording-files`), and the comparison of the backend's own
+settlement lines with the calls of a run (`recording-log`). `camerax-runner-pinch` lets the real runner run
 `gestures` and `zoomed-large-request` against a stand-in for the app and answers each pinch with
 the lines a scenario gives it; its runs take about a minute, side by side. None of these tests runs
 the real `adb`: those that need one bring a simulated executable and start their child processes

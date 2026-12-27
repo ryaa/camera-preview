@@ -1,4 +1,4 @@
-import { TestBed, discardPeriodicTasks, fakeAsync, flushMicrotasks, tick } from '@angular/core/testing';
+import { TestBed, discardPeriodicTasks, fakeAsync, flush, flushMicrotasks, tick } from '@angular/core/testing';
 
 import {
   CAMERA_PREVIEW_PLUGIN,
@@ -1055,6 +1055,394 @@ describe('CameraHarnessService', () => {
 
       // The recording did start; the rejected stop must not report it as idle.
       expect(service.recording()).toBe('recording');
+    }));
+  });
+
+  // What the Android plugin does from migration stage 3C on: a recording that ends without a
+  // stopRecordVideo() waiting for it leaves one outcome, which the next stopRecordVideo() collects.
+  describe('a recording that ends without a stop call', () => {
+    const VIDEO = { videoFilePath: '/data/user/0/app/cache/videoTmp_1.mp4' };
+
+    it('does not take an elapsed maxDuration for an end, a file or a failure', fakeAsync(() => {
+      create('android');
+      plugin.resolves('start').resolves('startRecordVideo');
+      settle(service.start({ position: 'rear' }));
+      const start = settle(service.startRecordVideo({ maxDuration: 1500 })).record;
+
+      tick(1499);
+      expect(service.uncollectedRecording()).toBeNull();
+      tick(1);
+
+      // Only the time has passed. Nothing was asked of the plugin, and nothing is shown as a result.
+      expect(service.uncollectedRecording()).toBe('max-duration');
+      expect(service.recording()).toBe('recording');
+      expect(service.lastVideo()).toBeNull();
+      expect(start.video).toBeUndefined();
+      expect(plugin.countOf('stopRecordVideo')).toBe(0);
+      expect(service.lastCall()?.id).toBe(start.id);
+      expect(service.log().some((entry) => /maxDuration of 1500 ms has elapsed/.test(entry.text ?? ''))).toBeTrue();
+    }));
+
+    it('learns from stopRecordVideo() that such a recording left a file', fakeAsync(() => {
+      create('android');
+      plugin.resolves('startRecordVideo').resolves('stopRecordVideo', VIDEO);
+      settle(service.startRecordVideo({ maxDuration: 1500 }));
+      tick(1500);
+
+      const { record } = settle(service.stopRecordVideo());
+
+      expect(record.video?.path).toBe(VIDEO.videoFilePath);
+      expect(record.video?.deliveredBy).toBe('stopRecordVideo');
+      expect(record.video?.publication).toBe('published');
+      expect(service.lastVideo()?.callId).toBe(record.id);
+      expect(service.recording()).toBe('idle');
+      expect(service.uncollectedRecording()).toBeNull();
+    }));
+
+    it('learns from stopRecordVideo() that such a recording failed, and can record again', fakeAsync(() => {
+      create('android');
+      plugin
+        .resolves('startRecordVideo')
+        .rejects('stopRecordVideo', { message: 'video recording failed: ERROR_ENCODING_FAILED' });
+      settle(service.startRecordVideo({ maxDuration: 1500 }));
+      tick(1500);
+
+      const { record } = settle(service.stopRecordVideo());
+
+      expect(record.outcome).toBe('rejected');
+      expect(record.error).toBe('video recording failed: ERROR_ENCODING_FAILED');
+      expect(record.expectedUnsupported).toBeFalse();
+      expect(record.video).toBeUndefined();
+      expect(service.lastVideo()).toBeNull();
+      expect(service.recording()).toBe('idle');
+      expect(service.uncollectedRecording()).toBeNull();
+
+      settle(service.startRecordVideo({}));
+      expect(service.recording()).toBe('recording');
+    }));
+
+    it('expects no end of a recording without a limit, or of one that was stopped before its limit', fakeAsync(() => {
+      create('android');
+      plugin.resolves('startRecordVideo').resolves('stopRecordVideo', VIDEO);
+
+      settle(service.startRecordVideo({ maxDuration: 0 }));
+      tick(60_000);
+      expect(service.uncollectedRecording()).toBeNull();
+      settle(service.stopRecordVideo());
+
+      settle(service.startRecordVideo({}));
+      tick(60_000);
+      expect(service.uncollectedRecording()).toBeNull();
+      settle(service.stopRecordVideo());
+
+      // The limit of a recording that was stopped says nothing about the next one, and no timer of
+      // it is left behind: nothing is waiting to run once the recording is over.
+      settle(service.startRecordVideo({ maxDuration: 1500 }));
+      settle(service.stopRecordVideo());
+      expect(flush()).toBe(0);
+      settle(service.startRecordVideo({}));
+      tick(1500);
+      expect(service.uncollectedRecording()).toBeNull();
+      expect(service.recording()).toBe('recording');
+    }));
+
+    it('keeps what a recording left collectable after the preview was stopped', fakeAsync(() => {
+      create('android');
+      plugin.resolves('start').resolves('stop').resolves('startRecordVideo');
+      settle(service.start({ position: 'rear' }));
+      settle(service.startRecordVideo({}));
+
+      settle(service.stop());
+
+      // The app's own recording is over, and a new one can be asked for; what it left is not known.
+      expect(service.session()).toBe('idle');
+      expect(service.recording()).toBe('idle');
+      expect(service.uncollectedRecording()).toBe('preview-stopped');
+      expect(service.lastVideo()).toBeNull();
+
+      // No preview is running; the plugin hands the file out all the same, once.
+      plugin.resolves('stopRecordVideo', VIDEO);
+      const collected = settle(service.stopRecordVideo()).record;
+
+      expect(collected.video?.path).toBe(VIDEO.videoFilePath);
+      expect(collected.video?.publication).toBe('published');
+      expect(service.lastVideo()?.callId).toBe(collected.id);
+      expect(service.uncollectedRecording()).toBeNull();
+      expect(service.recording()).toBe('idle');
+
+      plugin.rejects('stopRecordVideo', { message: 'Camera is not running' });
+      const again = settle(service.stopRecordVideo()).record;
+
+      expect(again.outcome).toBe('rejected');
+      expect(again.error).toBe('Camera is not running');
+      expect(service.recording()).toBe('idle');
+      expect(service.lastVideo()?.callId).toBe(collected.id);
+    }));
+
+    it('still has it to collect after a reset, and after another preview was started', fakeAsync(() => {
+      create('android');
+      plugin.resolves('start').resolves('stop').resolves('startRecordVideo');
+      settle(service.start({ position: 'rear' }));
+      settle(service.startRecordVideo({}));
+
+      void service.reset();
+      flushMicrotasks();
+
+      expect(service.session()).toBe('idle');
+      expect(service.recording()).toBe('idle');
+      expect(service.uncollectedRecording()).toBe('preview-stopped');
+
+      settle(service.start({ position: 'front' }));
+      expect(service.uncollectedRecording()).toBe('preview-stopped');
+
+      plugin.resolves('stopRecordVideo', VIDEO);
+      const { record } = settle(service.stopRecordVideo());
+
+      expect(record.video?.publication).toBe('published');
+      expect(service.lastVideo()?.path).toBe(VIDEO.videoFilePath);
+      expect(service.uncollectedRecording()).toBeNull();
+      expect(service.session()).toBe('running');
+    }));
+
+    it('keeps it when a start is turned away, and gives it up when another recording is accepted', fakeAsync(() => {
+      create('android');
+      plugin.resolves('start').resolves('stop').resolves('startRecordVideo');
+      settle(service.start({}));
+      settle(service.startRecordVideo({}));
+      settle(service.stop());
+      expect(service.uncollectedRecording()).toBe('preview-stopped');
+
+      // No preview: the plugin turns this start away and gives nothing up.
+      plugin.rejects('startRecordVideo', { message: 'Camera is not running' });
+      settle(service.startRecordVideo({}));
+      expect(service.recording()).toBe('idle');
+      expect(service.uncollectedRecording()).toBe('preview-stopped');
+
+      settle(service.start({}));
+      plugin.resolves('startRecordVideo');
+      settle(service.startRecordVideo({}));
+      expect(service.recording()).toBe('recording');
+      expect(service.uncollectedRecording()).toBeNull();
+    }));
+
+    it('takes a pause during a recording as its end, with the outcome still to collect', fakeAsync(() => {
+      create('android');
+      plugin.resolves('start').resolves('startRecordVideo');
+      settle(service.start({}));
+      settle(service.startRecordVideo({ maxDuration: 5000 }));
+
+      service.appPaused();
+
+      // The preview comes back by itself; only the recording is over.
+      expect(service.session()).toBe('running');
+      expect(service.recording()).toBe('idle');
+      expect(service.uncollectedRecording()).toBe('app-paused');
+      // The limit of a recording that is over says nothing any more.
+      tick(5000);
+      expect(service.uncollectedRecording()).toBe('app-paused');
+
+      plugin.resolves('stopRecordVideo', VIDEO);
+      const { record } = settle(service.stopRecordVideo());
+
+      expect(record.video?.publication).toBe('published');
+      expect(service.lastVideo()?.path).toBe(VIDEO.videoFilePath);
+      expect(service.uncollectedRecording()).toBeNull();
+      expect(service.recording()).toBe('idle');
+    }));
+
+    it('leaves a start that is still pending alone when the app is paused, as the microphone dialog does', fakeAsync(() => {
+      create('android');
+      const pending = plugin.settlesLater('startRecordVideo');
+      const call = service.startRecordVideo({});
+      flushMicrotasks();
+
+      service.appPaused();
+
+      expect(service.recording()).toBe('starting');
+      expect(service.uncollectedRecording()).toBeNull();
+
+      pending.resolve();
+      settle(call);
+      expect(service.recording()).toBe('recording');
+    }));
+
+    it('assumes none of this on iOS, which does not record', fakeAsync(() => {
+      create('ios');
+      plugin.resolves('start').resolves('stop').resolves('startRecordVideo');
+      settle(service.start({}));
+      settle(service.startRecordVideo({ maxDuration: 1500 }));
+      tick(1500);
+      expect(service.uncollectedRecording()).toBeNull();
+
+      service.appPaused();
+      expect(service.recording()).toBe('recording');
+      expect(service.uncollectedRecording()).toBeNull();
+
+      settle(service.stop());
+      expect(service.recording()).toBe('idle');
+      expect(service.uncollectedRecording()).toBeNull();
+    }));
+  });
+
+  describe('a rejected stopRecordVideo() on Android', () => {
+    const VIDEO = { videoFilePath: '/data/user/0/app/cache/videoTmp.mp4' };
+
+    it('returns to idle, ready for another recording, whenever the plugin says that nothing is recording', fakeAsync(() => {
+      create('android');
+      plugin.resolves('startRecordVideo');
+
+      for (const message of [
+        'no video recording in progress',
+        'Camera is not running',
+        'video recording failed: ERROR_ENCODING_FAILED',
+        'video recording failed: the output file is missing or empty',
+        'video recording did not finalise within 5000ms',
+        'failed to stop video recording: java.lang.IllegalStateException: the recorder is closed',
+      ]) {
+        // Each round starts with the recording the round before could not have blocked.
+        settle(service.startRecordVideo({}));
+        expect(service.recording()).withContext(message).toBe('recording');
+        plugin.rejects('stopRecordVideo', { message });
+
+        const { record } = settle(service.stopRecordVideo());
+
+        expect(record.outcome).withContext(message).toBe('rejected');
+        expect(record.error).withContext(message).toBe(message);
+        // A failure of the run: recording is implemented on Android.
+        expect(record.expectedUnsupported).withContext(message).toBeFalse();
+        expect(service.recording()).withContext(message).toBe('idle');
+        expect(service.lastVideo()).withContext(message).toBeNull();
+      }
+    }));
+
+    it('leaves the state to the stop that is already waiting when a second one is turned away', fakeAsync(() => {
+      create('android');
+      plugin.resolves('startRecordVideo');
+      settle(service.startRecordVideo({}));
+      const first = plugin.settlesLater('stopRecordVideo');
+      const firstCall = service.stopRecordVideo();
+      flushMicrotasks();
+      plugin.rejects('stopRecordVideo', { message: 'a video recording stop is already in progress' });
+
+      const second = settle(service.stopRecordVideo()).record;
+
+      expect(second.outcome).toBe('rejected');
+      expect(service.recording()).toBe('stopping');
+
+      first.resolve(VIDEO);
+      const { record } = settle(firstCall);
+
+      expect(record.video?.publication).toBe('published');
+      expect(service.lastVideo()?.callId).toBe(record.id);
+      expect(service.recording()).toBe('idle');
+    }));
+  });
+
+  describe('a failed startRecordVideo() on Android', () => {
+    it('is a failure of the run, and leaves the preview and the next start as they were', fakeAsync(() => {
+      create('android');
+      plugin.resolves('start');
+      settle(service.start({}));
+      plugin.rejects('startRecordVideo', { message: 'Permission failed: user denied access to microphone.' });
+
+      const { record } = settle(service.startRecordVideo({}));
+
+      expect(record.outcome).toBe('rejected');
+      expect(record.error).toBe('Permission failed: user denied access to microphone.');
+      expect(record.expectedUnsupported).toBeFalse();
+      expect(service.recording()).toBe('idle');
+      expect(service.uncollectedRecording()).toBeNull();
+      expect(service.session()).toBe('running');
+
+      plugin.resolves('startRecordVideo');
+      settle(service.startRecordVideo({}));
+      expect(service.recording()).toBe('recording');
+    }));
+
+    it('returns to idle when the start is rejected after its deadline', fakeAsync(() => {
+      create('android');
+      const pending = plugin.settlesLater('startRecordVideo');
+      const { record } = settle(service.startRecordVideo({ maxDuration: 1500 }), 10_000);
+      expect(record.outcome).toBe('unsettled');
+      // Assumed, so that Stop stays available while the plugin waits for the microphone dialog.
+      expect(service.recording()).toBe('recording');
+
+      pending.reject({ message: 'Permission failed: user denied access to microphone.' });
+      flushMicrotasks();
+
+      expect(service.recording()).toBe('idle');
+      expect(
+        service.log().some((entry) => entry.kind === 'late' && /user denied access to microphone/.test(entry.text ?? '')),
+      ).toBeTrue();
+      // Nothing started, so no limit runs.
+      tick(1500);
+      expect(service.uncollectedRecording()).toBeNull();
+    }));
+
+    it('follows a start that resolves after its deadline, and counts its maxDuration from then', fakeAsync(() => {
+      create('android');
+      const pending = plugin.settlesLater('startRecordVideo');
+      settle(service.startRecordVideo({ maxDuration: 1500 }), 10_000);
+      tick(1500);
+      // The app was not told that anything started: no limit is running yet.
+      expect(service.uncollectedRecording()).toBeNull();
+
+      pending.resolve();
+      flushMicrotasks();
+
+      expect(service.recording()).toBe('recording');
+      tick(1499);
+      expect(service.uncollectedRecording()).toBeNull();
+      tick(1);
+      expect(service.uncollectedRecording()).toBe('max-duration');
+    }));
+
+    it('does not let a late rejection of an earlier start end a newer recording', fakeAsync(() => {
+      create('android');
+      const first = plugin.settlesLater('startRecordVideo');
+      settle(service.startRecordVideo({}), 10_000);
+      plugin.rejects('stopRecordVideo', { message: 'no video recording in progress' });
+      settle(service.stopRecordVideo());
+      expect(service.recording()).toBe('idle');
+      plugin.resolves('startRecordVideo');
+      settle(service.startRecordVideo({}));
+      expect(service.recording()).toBe('recording');
+
+      first.reject({ message: 'video recording was stopped before it started' });
+      flushMicrotasks();
+
+      expect(service.recording()).toBe('recording');
+    }));
+  });
+
+  describe('the microphone on Android', () => {
+    it('is never asked for through the WebView: the plugin asks itself when a recording needs it', fakeAsync(() => {
+      create('android');
+      const getUserMedia = spyOn(navigator.mediaDevices, 'getUserMedia');
+      plugin
+        .resolves('start')
+        .resolves('stop')
+        .resolves('startRecordVideo')
+        .resolves('stopRecordVideo', { videoFilePath: '/data/user/0/app/cache/videoTmp.mp4' });
+
+      settle(service.start({ position: 'rear' }));
+      settle(service.startRecordVideo({}));
+      settle(service.stopRecordVideo());
+      settle(service.stop());
+      settle(service.start({ position: 'rear', disableAudio: true }));
+      settle(service.startRecordVideo({ withFlash: true }));
+      settle(service.stopRecordVideo());
+
+      expect(getUserMedia).not.toHaveBeenCalled();
+      expect(plugin.calls.map((call) => call.method)).toEqual([
+        'start',
+        'startRecordVideo',
+        'stopRecordVideo',
+        'stop',
+        'start',
+        'startRecordVideo',
+        'stopRecordVideo',
+      ]);
     }));
   });
 });

@@ -191,3 +191,130 @@ export function inspectMp4(bytes) {
   });
   return info;
 }
+
+/** Walks the boxes of an MP4 between two offsets; a box that does not fit ends the walk. */
+function walkBoxes(bytes, start, end, visit) {
+  let offset = start;
+  while (offset + 8 <= end) {
+    let size = bytes.readUInt32BE(offset);
+    const type = bytes.toString('latin1', offset + 4, offset + 8);
+    let header = 8;
+    if (size === 1 && offset + 16 <= end) {
+      size = Number(bytes.readBigUInt64BE(offset + 8));
+      header = 16;
+    } else if (size === 0) {
+      size = end - offset;
+    }
+    if (size < header || offset + size > end) {
+      return;
+    }
+    visit(type, offset + header, offset + size);
+    offset += size;
+  }
+}
+
+/** The turn a track header's matrix asks a player for, clockwise in degrees; null for any other matrix. */
+function rotationOf(a, b, c, d) {
+  const key = [a, b, c, d].map((value) => Math.sign(Math.round(value / 65536))).join(',');
+  return { '1,0,0,1': 0, '0,1,-1,0': 90, '-1,0,0,-1': 180, '0,-1,1,0': 270 }[key] ?? null;
+}
+
+/**
+ * What a recording is, track by track, read from its `moov` box: the codec, how many samples there
+ * are and how long they last, the coded size of the video and the turn a player has to apply to
+ * it, the channels and the rate of the audio - and how many bytes of media the file holds.
+ *
+ * This says what the file claims. That it plays is a different question, which only a decoder
+ * answers (lib/video-playback.mjs).
+ *
+ * @returns {{ isMp4: boolean, durationSeconds: number|null, mediaBytes: number, video: Array<object>, audio: Array<object>, other: string[] }}
+ *   `video` entries: `{ codec, width, height, rotation, displayWidth, displayHeight, samples, durationSeconds }`
+ *   (`rotation` null when the matrix is not a quarter turn; `display*` are the size as it is played);
+ *   `audio` entries: `{ codec, channels, sampleRate, samples, durationSeconds }`
+ */
+export function describeMp4(bytes) {
+  const info = { isMp4: false, durationSeconds: null, mediaBytes: 0, video: [], audio: [], other: [] };
+  const fits = (offset, length, end) => offset >= 0 && offset + length <= end;
+  walkBoxes(bytes, 0, bytes.length, (type, start, end) => {
+    if (type === 'ftyp') {
+      info.isMp4 = true;
+    } else if (type === 'mdat') {
+      info.mediaBytes += end - start;
+    } else if (type === 'moov') {
+      walkBoxes(bytes, start, end, (inner, innerStart, innerEnd) => {
+        if (inner === 'mvhd' && fits(innerStart, bytes[innerStart] === 1 ? 32 : 20, innerEnd)) {
+          const version = bytes[innerStart];
+          const timescale = bytes.readUInt32BE(innerStart + (version === 1 ? 20 : 12));
+          const duration = version === 1 ? Number(bytes.readBigUInt64BE(innerStart + 24)) : bytes.readUInt32BE(innerStart + 16);
+          info.durationSeconds = timescale > 0 ? duration / timescale : null;
+        } else if (inner === 'trak') {
+          const track = { handler: null, codec: null, samples: null, durationSeconds: null, rotation: null, headerWidth: null, headerHeight: null };
+          walkBoxes(bytes, innerStart, innerEnd, (trak, trakStart, trakEnd) => {
+            if (trak === 'tkhd') {
+              const matrix = trakStart + (bytes[trakStart] === 1 ? 52 : 40);
+              if (fits(matrix, 44, trakEnd)) {
+                track.rotation = rotationOf(bytes.readInt32BE(matrix), bytes.readInt32BE(matrix + 4), bytes.readInt32BE(matrix + 12), bytes.readInt32BE(matrix + 16));
+                track.headerWidth = bytes.readUInt32BE(matrix + 36) / 65536;
+                track.headerHeight = bytes.readUInt32BE(matrix + 40) / 65536;
+              }
+            } else if (trak === 'mdia') {
+              walkBoxes(bytes, trakStart, trakEnd, (mdia, mdiaStart, mdiaEnd) => {
+                if (mdia === 'hdlr' && fits(mdiaStart, 12, mdiaEnd)) {
+                  track.handler = bytes.toString('latin1', mdiaStart + 8, mdiaStart + 12);
+                } else if (mdia === 'mdhd' && fits(mdiaStart, bytes[mdiaStart] === 1 ? 32 : 20, mdiaEnd)) {
+                  const version = bytes[mdiaStart];
+                  const timescale = bytes.readUInt32BE(mdiaStart + (version === 1 ? 20 : 12));
+                  const duration = version === 1 ? Number(bytes.readBigUInt64BE(mdiaStart + 24)) : bytes.readUInt32BE(mdiaStart + 16);
+                  track.durationSeconds = timescale > 0 ? duration / timescale : null;
+                } else if (mdia === 'minf') {
+                  walkBoxes(bytes, mdiaStart, mdiaEnd, (minf, minfStart, minfEnd) => {
+                    if (minf !== 'stbl') {
+                      return;
+                    }
+                    walkBoxes(bytes, minfStart, minfEnd, (stbl, stblStart, stblEnd) => {
+                      if (stbl === 'stsz' && fits(stblStart, 12, stblEnd)) {
+                        track.samples = bytes.readUInt32BE(stblStart + 8);
+                      } else if (stbl === 'stsd' && fits(stblStart, 16, stblEnd)) {
+                        // The first sample entry: its type is the codec; what follows depends on the kind of track.
+                        const entry = stblStart + 8;
+                        track.codec = bytes.toString('latin1', entry + 4, entry + 8);
+                        track.entry = { offset: entry, end: stblEnd };
+                      }
+                    });
+                  });
+                }
+              });
+            }
+          });
+          const entry = track.entry;
+          if (track.handler === 'vide') {
+            const coded = entry && fits(entry.offset + 32, 4, entry.end) ? { width: bytes.readUInt16BE(entry.offset + 32), height: bytes.readUInt16BE(entry.offset + 34) } : { width: null, height: null };
+            const turned = track.rotation === 90 || track.rotation === 270;
+            info.video.push({
+              codec: track.codec,
+              width: coded.width,
+              height: coded.height,
+              rotation: track.rotation,
+              displayWidth: turned ? coded.height : coded.width,
+              displayHeight: turned ? coded.width : coded.height,
+              samples: track.samples,
+              durationSeconds: track.durationSeconds,
+            });
+          } else if (track.handler === 'soun') {
+            const has = entry && fits(entry.offset + 24, 12, entry.end);
+            info.audio.push({
+              codec: track.codec,
+              channels: has ? bytes.readUInt16BE(entry.offset + 24) : null,
+              sampleRate: has ? bytes.readUInt16BE(entry.offset + 32) : null,
+              samples: track.samples,
+              durationSeconds: track.durationSeconds,
+            });
+          } else if (track.handler) {
+            info.other.push(track.handler);
+          }
+        }
+      });
+    }
+  });
+  return info;
+}

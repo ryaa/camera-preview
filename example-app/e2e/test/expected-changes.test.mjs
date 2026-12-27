@@ -266,109 +266,197 @@ describe('totals and report', () => {
   });
 });
 
-// The manifest that judges the CameraX backend at migration stage 3B, as it is checked in. A rule in
-// it must accept a placeholder rejection only where a recording method was called and only with that
-// method's own message - and nothing in it may accept a rejection of captureSample or of the flash
-// and opacity methods, which this stage implements.
-describe('the stage 3B manifest (e2e/expected-changes/android-camerax-stage3b.json)', () => {
-  const STAGE3B = loadManifest(join(dirname(fileURLToPath(import.meta.url)), '..', 'expected-changes', 'android-camerax-stage3b.json'));
-  const METHODS = ['startRecordVideo', 'stopRecordVideo'];
-  const IMPLEMENTED = ['getSupportedFlashModes', 'setFlashMode', 'setOpacity'];
-  const placeholder = (method) => `${method} is not available in this build (migration stage 3b)`;
-  const earlier = (method) => `${method} is not available in this build (migration stage 3a)`;
+// The manifest that judges the CameraX backend at migration stage 3C, as it is checked in. Every
+// method is implemented at this stage: nothing in it may accept a method that is turned away as
+// unavailable, a recording without its file or a call that does not settle. What it accepts about
+// recording is each deliberate correction, on the path of the call it is about and with its exact
+// message.
+describe('the stage 3C manifest (e2e/expected-changes/android-camerax-stage3c.json)', () => {
+  const STAGE3C = loadManifest(join(dirname(fileURLToPath(import.meta.url)), '..', 'expected-changes', 'android-camerax-stage3c.json'));
+  const RECORDING = ['startRecordVideo', 'stopRecordVideo'];
+  const EARLIER = ['getSupportedFlashModes', 'setFlashMode', 'setOpacity', 'captureSample'];
+  const placeholder = (method, stage = '3b') => `${method} is not available in this build (migration stage ${stage})`;
+  const NPE = "Attempt to invoke virtual method 'void android.media.MediaRecorder.stop()' on a null object reference";
   const NO_DEVICE = 'api00-1x1-1dpi';
-  const sort = (differences) => classifyDifferences(differences, STAGE3B, NO_DEVICE);
-  const failed = (id, actual) => classifyChecks([{ id, status: 'failed', actual }], STAGE3B).changed.length;
+  const sort = (differences) => classifyDifferences(differences, STAGE3C, NO_DEVICE);
+  const accepted = (difference) => sort([difference]).matched.map((entry) => entry.decision);
+  const failed = (id, actual) => classifyChecks([{ id, status: 'failed', actual }], STAGE3C).changed.length;
 
-  it('names the backend build it judges and keeps only the recording methods as temporary', () => {
-    assert.equal(STAGE3B.backendMarker, 'backend=camerax stage=3b');
-    assert.deepEqual(STAGE3B.temporary, ['S3']);
-    assert.match(STAGE3B.decisions.S3, /^Temporary: startRecordVideo and stopRecordVideo reject/);
-    assert.ok(STAGE3B.decisions.D11b);
-    assert.ok(STAGE3B.decisions.D1s);
-    assert.ok(STAGE3B.decisions.D6);
-    assert.ok(STAGE3B.decisions.C1);
-    assert.doesNotMatch(JSON.stringify(STAGE3B), /migration stage (2|3a)/);
-    // Nothing temporary is about flash or opacity any more.
-    const temporary = [...STAGE3B.rules, ...STAGE3B.checks].filter((entry) => entry.decision === 'S3');
-    assert.ok(temporary.length > 0);
-    for (const entry of temporary) {
-      assert.doesNotMatch(JSON.stringify(entry), /Flash|Opacity/, entry.id);
+  it('names the backend build it judges and has nothing temporary left', () => {
+    assert.equal(STAGE3C.backendMarker, 'backend=camerax stage=3c');
+    assert.deepEqual(STAGE3C.temporary, []);
+    assert.equal(STAGE3C.decisions.S3, undefined);
+    for (const decision of ['D1', 'D1s', 'D11b', 'D6', 'C1', 'C9', 'C10', 'C11', 'C12', 'F2', 'D5']) {
+      assert.ok(STAGE3C.decisions[decision], decision);
     }
+    // No stage's placeholder is named anywhere in it.
+    assert.doesNotMatch(JSON.stringify(STAGE3C), /not available in this build|migration stage (2|3a|3b)\)/);
+    assert.doesNotMatch(JSON.stringify(STAGE3C.rules.map((rule) => rule.id)), /placeholder/);
   });
 
-  it('accepts each recording method’s own message on that method’s own path', () => {
-    const differences = METHODS.flatMap((method) => [
-      { path: `R.${method}.error`, actual: placeholder(method) },
-      { path: `H.${method}:some-variant.error`, expected: 'an old Camera1 message', actual: placeholder(method) },
-    ]);
-
-    const { matched, unmatched } = sort(differences);
-
-    assert.deepEqual(unmatched, []);
-    assert.equal(matched.length, 4);
-    assert.deepEqual([...new Set(matched.map((entry) => entry.decision))], ['S3']);
-    assert.deepEqual(
-      [...new Set(matched.map((entry) => entry.by))].sort(),
-      METHODS.map((method) => `rule placeholder-message-${method}`).sort(),
-    );
-  });
-
-  it('does not accept the other recording method’s message on a placeholder path', () => {
-    for (const called of METHODS) {
-      for (const named of METHODS.filter((method) => method !== called)) {
-        const { matched, unmatched } = sort([{ path: `R.${called}.error`, actual: placeholder(named) }]);
-        assert.equal(matched.length, 0, `${called} rejecting with the message of ${named}`);
-        assert.equal(unmatched.length, 1, `${called} rejecting with the message of ${named}`);
+  it('accepts no placeholder rejection of the recording methods: this stage implements them', () => {
+    for (const method of RECORDING) {
+      for (const difference of [
+        { path: `R.${method}.error`, actual: placeholder(method) },
+        { path: `R.${method}.error`, actual: placeholder(method, '3c') },
+        { path: `R2.${method}.error`, actual: placeholder(method) },
+        { path: `H.${method}:some-variant.error`, expected: 'an old Camera1 message', actual: placeholder(method) },
+        { path: `R.${method}.outcome`, expected: 'resolved', actual: 'rejected' },
+        { path: `R2.${method}.outcome`, expected: 'resolved', actual: 'rejected' },
+        { path: `R.${method}.outcome`, expected: 'resolved', actual: 'unsettled' },
+        { path: `R.${method}.result`, expected: { videoFilePath: '/data/user/0/app/cache/videoTmp<_n>.mp4' } },
+      ]) {
+        assert.deepEqual(accepted(difference), [], `${difference.path} ${JSON.stringify(difference.actual)}`);
       }
     }
+    // A recording without a file, without one of its tracks, or with another result shape is a regression.
+    for (const difference of [
+      { path: 'R.recording:container', expected: { isMp4: true, tracks: ['soun', 'vide'] } },
+      { path: 'R2.recording:container', expected: { isMp4: true, tracks: ['soun', 'vide'] } },
+      { path: 'R.recording:container.isMp4', expected: true, actual: false },
+      { path: 'R.recording:container.tracks.0', expected: 'soun', actual: 'vide' },
+      { path: 'R.recording:container.tracks.1', expected: 'vide' },
+      { path: 'R.stopRecordVideo.result.videoFilePath', expected: '/data/user/0/app/cache/videoTmp<_n>.mp4', actual: '/sdcard/Movies/video.mp4' },
+      { path: 'R4.capture.stopRecordVideoAfterwards', expected: 'resolved', actual: 'rejected: no video recording in progress' },
+      { path: 'R4.captureSample.outcome', expected: 'resolved', actual: 'rejected' },
+      { path: 'R3.capture.outcome', expected: 'resolved', actual: 'rejected' },
+      { path: 'R3.capture.stopRecordVideoAfterwards', expected: 'resolved', actual: 'rejected: no video recording in progress' },
+    ]) {
+      assert.deepEqual(accepted(difference), [], difference.path);
+    }
+    for (const [id, actual] of [
+      ['R/start-resolves-immediately', { outcome: 'rejected', error: placeholder('startRecordVideo'), ms: 12 }],
+      ['R/stop-returns-path', placeholder('stopRecordVideo')],
+      ['R/stop-returns-path', 'no video recording in progress'],
+      ['R/file-is-playable-container', null],
+      ['R2/start-resolves', { outcome: 'rejected', error: 'camera preview is not ready' }],
+      ['R2/file-is-readable', 'no file path in the result'],
+      ['R2/max-duration-honoured', { durationSeconds: 4.1, acceptedSeconds: [1, 2.5] }],
+      ['R3/observed', undefined],
+      ['R4/observed', undefined],
+    ]) {
+      assert.equal(failed(id, actual), 0, id);
+    }
   });
 
-  it('accepts no rejection of flash or opacity: this stage implements them', () => {
-    for (const method of IMPLEMENTED) {
-      const rejections = [
+  it('accepts stopRecordVideo() with nothing recorded saying so, in place of the internal exception, and only there', () => {
+    const path = 'R.stopRecordVideo:nothing-recording.error';
+    assert.deepEqual(accepted({ path, expected: NPE, actual: 'no video recording in progress' }), ['C12']);
+    assert.deepEqual(accepted({ path, expected: NPE, actual: 'Camera is not running' }), []);
+    assert.deepEqual(accepted({ path, expected: NPE, actual: placeholder('stopRecordVideo') }), []);
+    assert.deepEqual(accepted({ path, expected: NPE }), []);
+    assert.deepEqual(accepted({ path: 'R.stopRecordVideo.error', actual: 'no video recording in progress' }), []);
+    assert.deepEqual(accepted({ path: 'R2.stopRecordVideo.error', actual: 'no video recording in progress' }), []);
+    assert.deepEqual(accepted({ path: 'R.stopRecordVideo:nothing-recording.outcome', expected: 'rejected', actual: 'resolved' }), []);
+  });
+
+  it('accepts each call that is turned away during a recording on its own path, with its own message', () => {
+    const cases = {
+      'second-startRecordVideo': ['C9', 'app-terminated', 'a video recording is already in progress'],
+      captureSample: ['C10', 'unsettled', 'captureSample is not available while recording'],
+      flip: ['C11', 'resolved', 'a video recording is in progress'],
+    };
+    for (const [call, [decision, before, message]] of Object.entries(cases)) {
+      assert.deepEqual(accepted({ path: `R3.${call}.outcome`, expected: before, actual: 'rejected' }), [decision], call);
+      assert.deepEqual(accepted({ path: `R3.${call}.error`, actual: message }), [decision], call);
+      // Not with another call's message, not resolved, not unsettled, and not in another case.
+      for (const [other, [, , otherMessage]] of Object.entries(cases)) {
+        if (other !== call) {
+          assert.deepEqual(accepted({ path: `R3.${call}.error`, actual: otherMessage }), [], `${call} with the message of ${other}`);
+        }
+      }
+      assert.deepEqual(accepted({ path: `R3.${call}.error`, actual: 'Camera is not running' }), [], call);
+      assert.deepEqual(accepted({ path: `R3.${call}.error`, actual: placeholder('startRecordVideo') }), [], call);
+      assert.deepEqual(accepted({ path: `R3.${call}.outcome`, expected: before, actual: 'app-terminated' }), [], call);
+      assert.deepEqual(accepted({ path: `R4.${call}.outcome`, expected: 'resolved', actual: 'rejected' }), [], call);
+      assert.deepEqual(accepted({ path: `R4.${call}.error`, actual: message }), [], call);
+    }
+    assert.deepEqual(accepted({ path: 'R3.captureSample.outcome', expected: 'unsettled', actual: 'resolved' }), []);
+    assert.deepEqual(accepted({ path: 'R3.flip.outcome', expected: 'resolved', actual: 'unsettled' }), []);
+    // The app survives the second start, and the recording it did not disturb is stopped afterwards.
+    assert.deepEqual(accepted({ path: 'R3.second-startRecordVideo.appSurvived', expected: false, actual: true }), ['C9']);
+    assert.deepEqual(accepted({ path: 'R3.second-startRecordVideo.appSurvivedStopRecordVideo', actual: true }), ['C9']);
+    assert.deepEqual(accepted({ path: 'R3.second-startRecordVideo.stopRecordVideoAfterwards', actual: 'resolved' }), ['C9']);
+    assert.deepEqual(accepted({ path: 'R3.second-startRecordVideo.stopRecordVideoAfterwards', actual: 'rejected: no video recording in progress' }), []);
+    assert.deepEqual(accepted({ path: 'R3.second-startRecordVideo.appSurvivedStopRecordVideo', actual: false }), []);
+    // No other call of the case may stop surviving, or stop giving its recording afterwards.
+    for (const call of ['capture', 'captureSample', 'flip', 'stop']) {
+      assert.deepEqual(accepted({ path: `R3.${call}.appSurvived`, expected: true, actual: false }), [], call);
+      assert.deepEqual(accepted({ path: `R3.${call}.appSurvivedStopRecordVideo`, expected: true, actual: false }), [], call);
+    }
+    for (const call of ['capture', 'captureSample', 'flip']) {
+      assert.deepEqual(accepted({ path: `R3.${call}.stopRecordVideoAfterwards`, expected: 'resolved', actual: 'rejected: no video recording in progress' }), [], call);
+    }
+  });
+
+  it('accepts the recording that is kept when the preview is stopped, and only as a file', () => {
+    const path = 'R3.stop.stopRecordVideoAfterwards';
+    assert.deepEqual(accepted({ path, expected: 'rejected: Camera is not running', actual: 'resolved' }), ['F2']);
+    assert.deepEqual(accepted({ path, expected: 'rejected: Camera is not running', actual: 'rejected: no video recording in progress' }), []);
+    assert.deepEqual(accepted({ path, expected: 'rejected: Camera is not running', actual: 'unsettled' }), []);
+    assert.deepEqual(accepted({ path: 'R3.stop.outcome', expected: 'resolved', actual: 'rejected' }), []);
+    assert.deepEqual(accepted({ path: 'R4.capture.stopRecordVideoAfterwards', expected: 'resolved', actual: 'rejected: Camera is not running' }), []);
+  });
+
+  it('accepts the app surviving a recording without the microphone permission, with the dialog up and no answer yet', () => {
+    assert.deepEqual(accepted({ path: 'U.startRecordVideo.appSurvived', expected: false, actual: true }), ['D5']);
+    assert.deepEqual(accepted({ path: 'U.start.outcome', expected: 'resolved', actual: 'rejected' }), []);
+    assert.deepEqual(accepted({ path: 'R.startRecordVideo.appSurvived', expected: false, actual: true }), []);
+    assert.equal(failed('U/crashes-without-microphone', { startRecordVideo: 'no-result', appSurvived: true }), 1);
+    // Not when the app ended after all, and not when the call was answered without the permission.
+    assert.equal(failed('U/crashes-without-microphone', { startRecordVideo: 'no-result', appSurvived: false }), 0);
+    assert.equal(failed('U/crashes-without-microphone', { startRecordVideo: 'resolved', appSurvived: true }), 0);
+    assert.equal(failed('U/crashes-without-microphone', { startRecordVideo: 'rejected', appSurvived: true }), 0);
+  });
+
+  it('accepts no rejection of flash, opacity or captureSample: earlier stages implemented them', () => {
+    for (const method of EARLIER) {
+      for (const difference of [
         { path: `A.${method}.error`, actual: placeholder(method) },
-        { path: `A.${method}.error`, actual: earlier(method) },
+        { path: `A.${method}.error`, actual: placeholder(method, '3a') },
         { path: `M.${method}:torch.error`, actual: placeholder(method) },
         { path: `M.${method}.outcome`, expected: 'resolved', actual: 'rejected' },
-        { path: `L2.${method}.outcome`, expected: 'unsettled', actual: 'rejected' },
-        { path: `A.${method}.result`, expected: { result: ['off', 'auto', 'on', 'torch'] } },
-      ];
-      for (const difference of rejections) {
-        const { matched, unmatched } = sort([difference]);
-        assert.equal(matched.length, 0, `${difference.path} ${JSON.stringify(difference.actual)}`);
-        assert.equal(unmatched.length, 1, difference.path);
+      ]) {
+        assert.deepEqual(accepted(difference), [], `${difference.path} ${JSON.stringify(difference.actual)}`);
       }
+    }
+    assert.deepEqual(accepted({ path: 'L2.setOpacity.outcome', expected: 'unsettled', actual: 'rejected' }), []);
+    assert.deepEqual(accepted({ path: 'A.getSupportedFlashModes.result', expected: { result: ['off', 'auto', 'on', 'torch'] } }), []);
+    assert.deepEqual(accepted({ path: 'A.captureSample.outcome', expected: 'resolved', actual: 'rejected' }), []);
+    assert.deepEqual(accepted({ path: 'G.captureSample.image', expected: { kind: 'base64' } }), []);
+    assert.deepEqual(accepted({ path: 'J.capture-with-sample.groups.0.calls.1.outcome', expected: 'resolved', actual: 'rejected' }), []);
+    assert.deepEqual(accepted({ path: 'F1.aspectDeltaPercent.sample', expected: 33.3, actual: null }), []);
+    // A sample is turned away only next to a recording: its message is no expected change anywhere else.
+    for (const path of ['A.captureSample.error', 'H.captureSample:again.error', 'J.overlapping-sample.groups.0.calls.0.error', 'K.captureSample.error']) {
+      assert.deepEqual(accepted({ path, actual: 'captureSample is not available while recording' }), [], path);
     }
     // The flash modes Camera1 set are all still set: a mode that is missing from the run is a regression.
     for (const mode of ['off', 'auto', 'on', 'torch']) {
-      assert.equal(sort([{ path: `M.setFlashMode:${mode}`, expected: { outcome: 'resolved' } }]).matched.length, 0, mode);
+      assert.deepEqual(accepted({ path: `M.setFlashMode:${mode}`, expected: { outcome: 'resolved' } }), [], mode);
     }
     assert.equal(failed('A/flash-modes', undefined), 0);
     assert.equal(failed('M/reported-modes-accepted', []), 0);
-    assert.equal(failed('M/unknown-mode-rejected', placeholder('setFlashMode')), 0);
     assert.equal(failed('M/unknown-mode-rejected', 'resolved'), 0);
+    assert.equal(failed('A/sample-jpeg', 'captureSample is not available while recording'), 0);
+    assert.equal(failed('G/sample-stays-base64', undefined), 0);
   });
 
   it('accepts setOpacity() settling where Camera1 never did, and nothing else about it', () => {
     for (const lab of ['L1', 'L2']) {
-      assert.equal(sort([{ path: `${lab}.setOpacity.outcome`, expected: 'unsettled', actual: 'resolved' }]).matched.length, 1, lab);
-      assert.equal(sort([{ path: `${lab}.setOpacity.outcome`, expected: 'unsettled', actual: 'rejected' }]).matched.length, 0, lab);
-      assert.equal(sort([{ path: `${lab}.setOpacity.error`, actual: 'Camera is not running' }]).matched.length, 0, lab);
+      assert.deepEqual(accepted({ path: `${lab}.setOpacity.outcome`, expected: 'unsettled', actual: 'resolved' }).length, 1, lab);
+      assert.deepEqual(accepted({ path: `${lab}.setOpacity.outcome`, expected: 'unsettled', actual: 'rejected' }), [], lab);
+      assert.deepEqual(accepted({ path: `${lab}.setOpacity.error`, actual: 'Camera is not running' }), [], lab);
       assert.equal(failed(`${lab}/set-opacity-never-settles`, { outcome: 'resolved' }), 1, lab);
-      assert.equal(failed(`${lab}/set-opacity-never-settles`, { outcome: 'rejected', error: placeholder('setOpacity') }), 0, lab);
       assert.equal(failed(`${lab}/set-opacity-never-settles`, { outcome: 'rejected', error: 'Camera is not running' }), 0, lab);
       // The preview must stay usable afterwards: that check is not listed, so its failure is a regression.
       assert.equal(failed(`${lab}/usable-afterwards`, 'rejected'), 0, lab);
     }
     // Only in the two opacity cases: a setOpacity() that resolves elsewhere has no recorded "unsettled" to differ from.
-    assert.equal(sort([{ path: 'N.setOpacity.outcome', expected: 'unsettled', actual: 'resolved' }]).matched.length, 0);
+    assert.deepEqual(accepted({ path: 'N.setOpacity.outcome', expected: 'unsettled', actual: 'resolved' }), []);
   });
 
   it('accepts the front lens no longer offering red-eye, and no other change of a flash list', () => {
-    const redEye = { path: 'C.getSupportedFlashModes.result.result.4', expected: 'red-eye' };
-    assert.equal(sort([redEye]).matched.length, 1);
-    assert.equal(sort([redEye]).matched[0].decision, 'D6');
+    assert.deepEqual(accepted({ path: 'C.getSupportedFlashModes.result.result.4', expected: 'red-eye' }), ['D6']);
     for (const difference of [
       { path: 'C.getSupportedFlashModes.result.result.3', expected: 'torch' },
       { path: 'C.getSupportedFlashModes.result.result.4', expected: 'red-eye', actual: 'strobe' },
@@ -376,93 +464,37 @@ describe('the stage 3B manifest (e2e/expected-changes/android-camerax-stage3b.js
       { path: 'A.getSupportedFlashModes.result.result.0', expected: 'off' },
       { path: 'M.getSupportedFlashModes.result.result.1', expected: 'auto', actual: 'on' },
     ]) {
-      assert.equal(sort([difference]).matched.length, 0, difference.path);
+      assert.deepEqual(accepted(difference), [], difference.path);
     }
   });
 
-  it('does not accept a placeholder message on the path of an implemented call (K.capture:resumed.error naming stopRecordVideo)', () => {
-    const reviewed = sort([{ path: 'K.capture:resumed.error', actual: placeholder('stopRecordVideo') }]);
-    assert.equal(reviewed.matched.length, 0);
-    assert.equal(reviewed.unmatched.length, 1);
-
+  it('accepts a recording message on no path of a call that is not made during a recording', () => {
+    const messages = ['a video recording is already in progress', 'a video recording is in progress', 'captureSample is not available while recording', 'no video recording in progress', 'video recording cannot start while a capture is in progress'];
     const calls = ['start', 'stop', 'flip', 'capture', 'capture:resumed', 'captureSample', 'captureSample:again', 'isCameraStarted', 'start:second', 'setOpacity', 'setFlashMode:torch', 'getSupportedFlashModes'];
     for (const call of calls) {
-      for (const method of METHODS) {
-        const { matched, unmatched } = sort([{ path: `K.${call}.error`, actual: placeholder(method) }]);
-        assert.equal(matched.length, 0, `${call} rejecting with the placeholder of ${method}`);
-        assert.equal(unmatched.length, 1, `${call} rejecting with the placeholder of ${method}`);
+      for (const actual of messages) {
+        const { matched, unmatched } = sort([{ path: `K.${call}.error`, actual }]);
+        assert.equal(matched.length, 0, `${call} rejecting with "${actual}"`);
+        assert.equal(unmatched.length, 1, `${call} rejecting with "${actual}"`);
       }
     }
   });
 
-  it('accepts no rejection of captureSample: stage 3A implemented it', () => {
-    const rejections = [
-      { path: 'A.captureSample.error', actual: 'captureSample is not available in this build (migration stage 3b)' },
-      { path: 'A.captureSample.error', actual: 'captureSample is not available in this build (migration stage 2)' },
-      { path: 'A.captureSample.outcome', expected: 'resolved', actual: 'rejected' },
-      { path: 'G.captureSample.image', expected: { kind: 'base64' } },
-      { path: 'J.overlapping-sample.groups.0.calls.0.outcome', expected: 'resolved', actual: 'rejected' },
-      { path: 'J.capture-with-sample.groups.0.calls.1.outcome', expected: 'resolved', actual: 'rejected' },
-      { path: 'J.capture-with-sample.groups.0.calls.1.error', actual: 'captureSample is not available in this build (migration stage 3b)' },
-      { path: 'F1.aspectDeltaPercent.sample', expected: 33.3, actual: null },
-    ];
-    for (const difference of rejections) {
-      const { matched, unmatched } = sort([difference]);
-      assert.equal(matched.length, 0, difference.path);
-      assert.equal(unmatched.length, 1, difference.path);
+  it('does not accept a message that only resembles one it names', () => {
+    for (const actual of ['no video recording in progress ', 'No video recording in progress', 'failed: no video recording in progress', 'no video recording', null]) {
+      assert.deepEqual(accepted({ path: 'R.stopRecordVideo:nothing-recording.error', expected: NPE, actual }), [], JSON.stringify(actual));
     }
-    assert.equal(failed('A/sample-jpeg', 'captureSample is not available in this build (migration stage 3b)'), 0);
-    assert.equal(failed('G/sample-stays-base64', undefined), 0);
-  });
-
-  it('does not accept a message that only resembles the placeholder', () => {
-    for (const actual of [
-      'stopRecordVideo is not available in this build (migration stage 2)',
-      'stopRecordVideo is not available in this build (migration stage 3)',
-      'stopRecordVideo is not available in this build (migration stage 3a)',
-      'stopRecordVideo is not available in this build (migration stage 3b) ',
-      'failed: stopRecordVideo is not available in this build (migration stage 3b)',
-      'stopRecordVideo is not available',
-      null,
-    ]) {
-      const { matched } = sort([{ path: 'R.stopRecordVideo.error', actual }]);
-      assert.equal(matched.length, 0, JSON.stringify(actual));
-    }
-  });
-
-  it('accepts the named nested case only with the message of the method that was called there', () => {
-    assert.equal(sort([{ path: 'R3.second-startRecordVideo.error', actual: placeholder('startRecordVideo') }]).matched.length, 1);
-    assert.equal(sort([{ path: 'R3.second-startRecordVideo.error', actual: placeholder('stopRecordVideo') }]).matched.length, 0);
-    // The calls of the concurrency lab are all implemented: an error there is never expected.
-    for (const path of [
-      'J.overlapping-sample.groups.0.calls.0.error',
-      'J.overlapping-sample.groups.1.calls.0.error',
-      'J.capture-with-sample.groups.0.calls.0.error',
-      'J.capture-with-sample.groups.0.calls.1.error',
-      'J.overlapping-capture.groups.0.calls.1.error',
-    ]) {
-      for (const method of [...METHODS, ...IMPLEMENTED]) {
-        assert.equal(sort([{ path, actual: placeholder(method) }]).matched.length, 0, `${path} with the placeholder of ${method}`);
-      }
+    for (const actual of ['a video recording is in progress', 'a video recording is already in progress.', 'video recording is already in progress']) {
+      assert.deepEqual(accepted({ path: 'R3.second-startRecordVideo.error', actual }), [], JSON.stringify(actual));
     }
   });
 
   it('has no rule that accepts an error on a path it does not name', () => {
-    for (const rule of STAGE3B.rules) {
+    for (const rule of STAGE3C.rules) {
       assert.doesNotMatch(rule.path, /^\^\(?\.[+*]/, rule.id);
       if (/error\$$/.test(rule.path)) {
         assert.ok(rule.actual && 'equals' in rule.actual, `${rule.id}: an error is accepted only with its exact text`);
       }
     }
-  });
-
-  it('accepts a listed check only with that check’s own observation', () => {
-    assert.equal(failed('R/stop-returns-path', placeholder('stopRecordVideo')), 1);
-    assert.equal(failed('R/stop-returns-path', placeholder('startRecordVideo')), 0);
-    assert.equal(failed('R/stop-returns-path', earlier('stopRecordVideo')), 0);
-    assert.equal(failed('R/start-resolves-immediately', { outcome: 'rejected', error: placeholder('startRecordVideo'), ms: 12 }), 1);
-    assert.equal(failed('R/start-resolves-immediately', { outcome: 'rejected', error: placeholder('stopRecordVideo'), ms: 12 }), 0);
-    assert.equal(failed('U/crashes-without-microphone', { startRecordVideo: 'rejected', appSurvived: true }), 1);
-    assert.equal(failed('U/crashes-without-microphone', { startRecordVideo: 'rejected', appSurvived: false }), 0);
   });
 });

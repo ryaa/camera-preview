@@ -40,8 +40,10 @@
     <uses-feature android:name="android.hardware.camera.autofocus" />
     <uses-permission android:name="android.permission.CAMERA" />
 
-    <!-- Video recording with audio (startRecordVideo). MODIFY_AUDIO_SETTINGS is requested together
-         with RECORD_AUDIO by Capacitor when the page asks for the microphone. -->
+    <!-- Video recording with audio (startRecordVideo). The plugin does not declare RECORD_AUDIO: an
+         app that records audio declares it, and the plugin asks for it at the first recording that
+         needs it. A preview started with disableAudio records without it. MODIFY_AUDIO_SETTINGS is
+         for a page that asks the WebView for the microphone; the plugin does not use it. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
 

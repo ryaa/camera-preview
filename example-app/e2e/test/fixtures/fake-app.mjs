@@ -101,7 +101,7 @@ export async function startFakeApp({ dir, serial, screen = SCREEN, dpr = 2.75, s
       const y = args?.y ?? 0;
       const preview = { x, y, width: args?.width ?? page.width - x, height: args?.height ?? page.height - y - (args?.paddingBottom ?? 0) };
       publish(preview, args?.toBack === true);
-      logged(`session created backend=camerax stage=3b g=${generation} position=${args?.position ?? 'rear'} toBack=${args?.toBack === true} enableZoom=${args?.enableZoom === true}`);
+      logged(`session created backend=camerax stage=3c g=${generation} position=${args?.position ?? 'rear'} toBack=${args?.toBack === true} enableZoom=${args?.enableZoom === true}`);
       logged(`bound g=${generation} configuration=PREVIEW+STILL R=${Math.round(preview.width * dpr)}x${Math.round(preview.height * dpr)} preview=1280x960 crop=(0, 0)-(1280, 960) still=${still.bound} crop=${still.crop} stillSizesOnOffer=${still.sizes} rotationDegrees=90`);
       logged(`flash bound g${generation} mode=off flashUnit=false`);
       return record(method, args, 'resolved');

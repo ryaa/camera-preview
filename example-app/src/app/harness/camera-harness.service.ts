@@ -25,7 +25,26 @@ import type { ImageMethod, ResultClassification } from './result-classifier';
 export type SessionState = 'idle' | 'starting' | 'running' | 'stopping' | 'failed';
 export type ReadyValue = boolean | 'unknown' | 'unsupported' | 'error';
 export type CallOutcome = 'resolved' | 'rejected' | 'unsettled';
+/**
+ * What the app knows of its own recording requests: it asked for a recording (`starting`), the
+ * plugin said that it started (`recording`), it asked for the stop (`stopping`). It is not a
+ * statement about a recording that ended without the app asking; see {@link UncollectedRecording}.
+ */
 export type RecordingState = 'idle' | 'starting' | 'recording' | 'stopping';
+
+/**
+ * Why the plugin may be holding the outcome of a recording that nobody has collected. The Android
+ * plugin keeps one outcome - a file or an error - of a recording that ended without a
+ * `stopRecordVideo()` waiting for it, until the next `stopRecordVideo()` collects it or another
+ * recording is accepted:
+ * - `max-duration`: the `maxDuration` the recording was started with has elapsed, so it may have
+ *   ended by itself. The plugin does not say when it does.
+ * - `preview-stopped`: the preview was stopped, or the harness reset, while the recording ran.
+ * - `app-paused`: the app was paused while the recording ran.
+ * Whether there is an outcome, and whether it is a file or an error, is learnt from
+ * `stopRecordVideo()` and from nothing else.
+ */
+export type UncollectedRecording = 'max-duration' | 'preview-stopped' | 'app-paused';
 
 /**
  * Whether a result became the one the harness shows, or why it did not:
@@ -71,9 +90,10 @@ export interface VideoResult {
   path: string;
   webViewUrl: string;
   /**
-   * Which promise delivered the file. Android resolves it from stop. A file on the start promise
-   * is accepted too, for an implementation that resolves it there when the recording ends; iOS
-   * declares `{ value }` on that promise but does not record today, so nothing arrives that way.
+   * Which promise delivered the file. Android resolves it from stop, also for a recording that had
+   * ended by itself before the stop was called. A file on the start promise is accepted too, for an
+   * implementation that resolves it there when the recording ends; iOS declares `{ value }` on that
+   * promise but does not record today, so nothing arrives that way.
    */
   deliveredBy: 'startRecordVideo' | 'stopRecordVideo';
   publication: ResultPublication;
@@ -133,6 +153,8 @@ interface InvokeOptions<T> {
   quiet?: boolean;
   /** Runs when a call settles after its deadline, so a late result is not lost. */
   onLateResolve?: (value: T, record: CallRecord) => void;
+  /** Runs when a call is rejected after its deadline. */
+  onLateReject?: () => void;
 }
 
 const DEADLINES_MS: Record<MethodName, number> = {
@@ -146,9 +168,23 @@ const DEADLINES_MS: Record<MethodName, number> = {
   // Above the five seconds the Android plugin gives a torch change, so that its own answer is seen.
   setFlashMode: 8_000,
   setOpacity: 3_000,
+  // The Android plugin settles a start only when the recorder has started or failed. Its microphone
+  // dialog, and its own time limits for a camera that is not ready, can outlast this: the call is
+  // then reported as unsettled, and its late settlement is followed.
   startRecordVideo: 10_000,
   stopRecordVideo: 15_000,
 };
+
+/**
+ * Rejections of `stopRecordVideo()` after which nothing is recording and nothing is left to
+ * collect. The Android plugin says so in two ways: there was nothing (`no video recording in
+ * progress` with a preview, `Camera is not running` without one), or this call was handed the error
+ * the recording ended with.
+ */
+const RECORDING_IS_OVER =
+  /not running|no video recording in progress|video recording failed: |video recording did not finalise within |failed to stop video recording: /i;
+/** Another `stopRecordVideo()` is already waiting for the same recording, and gets its outcome. */
+const STOP_ALREADY_WAITING = /a video recording stop is already in progress/i;
 
 /** The plugin instance the harness drives. Unit tests provide a fake; the app uses the real one. */
 export const CAMERA_PREVIEW_PLUGIN = new InjectionToken<CameraPreviewPlugin>('CameraPreviewPlugin', {
@@ -239,6 +275,12 @@ export class CameraHarnessService {
   public readonly session = signal<SessionState>('idle');
   public readonly ready = signal<ReadyState>({ value: 'unknown', atMs: 0 });
   public readonly recording = signal<RecordingState>('idle');
+  /**
+   * Set while the plugin may hold the outcome of a recording that ended without a stop call of the
+   * app; `stopRecordVideo()` collects it. Kept apart from `recording`, which says only what the app
+   * itself asked for and was told.
+   */
+  public readonly uncollectedRecording = signal<UncollectedRecording | null>(null);
   public readonly lastCall = signal<CallRecord | null>(null);
   public readonly lastImage = signal<DisplayedImage | null>(null);
   public readonly lastVideo = signal<VideoResult | null>(null);
@@ -289,6 +331,13 @@ export class CameraHarnessService {
   private recordingEpoch = 0;
   private recordingId = 0;
   private recordingIds = 0;
+  /**
+   * Android keeps the outcome of a recording that ended without a stop call waiting for it. iOS and
+   * the web do not record, so nothing is left to collect there.
+   */
+  private readonly keepsRecordingOutcome = this.platform === 'android';
+  /** Runs when the `maxDuration` of the recording in progress has elapsed. */
+  private maxDurationTimer: ReturnType<typeof setTimeout> | undefined;
   private geometry: SessionGeometry | null = null;
   private pollTimer: ReturnType<typeof setInterval> | undefined;
   private pollBusy = false;
@@ -356,7 +405,7 @@ export class CameraHarnessService {
     const alreadyStopped = /already stopped/i.test(result.record.error ?? '');
 
     if (result.record.outcome === 'resolved' || alreadyStopped) {
-      this.endRecordingLifecycle();
+      this.endRecordingLifecycle(true);
       this.setSession('idle');
     } else if (this.session() === 'stopping') {
       this.setSession(before);
@@ -417,17 +466,26 @@ export class CameraHarnessService {
     }
 
     // A start that does not settle within its deadline is reported as unsettled, and the recording
-    // is assumed to be running so that Stop stays available. Should the promise settle later with a
-    // file, the late-settlement hook takes that as the end of the recording. No implementation is
-    // known to do so today: iOS declares `{ value }` here, but its recorder start and completion
-    // handler are commented out, so with a preview running the call never settles and nothing is
-    // recorded.
-    const result = await this.invoke<unknown>(
-      'startRecordVideo',
-      options,
-      () => this.plugin.startRecordVideo(options),
-      { onLateResolve: (value, record) => this.acceptVideo(value, record, 'startRecordVideo', owner, token) },
-    );
+    // is assumed to be running so that Stop stays available. On Android such a start is still
+    // waiting, for the microphone dialog or for the camera, and settles later: a late rejection
+    // returns the state to idle, a late resolution confirms the recording. Should the promise settle
+    // later with a file, that is taken as the end of the recording. No implementation is known to do
+    // so today: iOS declares `{ value }` here, but its recorder start and completion handler are
+    // commented out, so with a preview running the call never settles and nothing is recorded.
+    const result = await this.invoke<unknown>('startRecordVideo', options, () => this.plugin.startRecordVideo(options), {
+      onLateResolve: (value, record) => {
+        if (this.ownsRecording(token)) {
+          this.recordingAccepted(token, options, record.id);
+        }
+        this.acceptVideo(value, record, 'startRecordVideo', owner, token);
+      },
+      onLateReject: () => {
+        // Only the start that the state was assumed from may say that nothing is recording.
+        if (this.ownsRecording(token) && this.recording() === 'recording') {
+          this.recordingOver();
+        }
+      },
+    });
 
     if (token.epoch !== this.recordingEpoch || token.id < this.recordingId) {
       // Reset, a stopped or new session, or a newer recording since this call was issued: the
@@ -436,14 +494,17 @@ export class CameraHarnessService {
       this.acceptVideo(result.value, result.record, 'startRecordVideo', owner, token);
     } else if (result.record.outcome === 'rejected') {
       // Only the start that owns the state returns it to idle. A rejected second start leaves the
-      // recording in progress as it is.
+      // recording in progress as it is. An outcome that may be waiting is left alone as well: the
+      // plugin gives one up only for a start that it accepts.
       if (this.recordingId === token.id) {
-        this.recordingId = 0;
-        this.recording.set('idle');
+        this.recordingOver();
       }
     } else {
       this.recordingId = token.id;
       this.recording.set('recording');
+      if (result.record.outcome === 'resolved') {
+        this.recordingAccepted(token, options, result.record.id);
+      }
       this.acceptVideo(result.value, result.record, 'startRecordVideo', owner, token);
     }
 
@@ -457,7 +518,9 @@ export class CameraHarnessService {
     this.recording.set('stopping');
 
     // Declared as Promise<void>, but Android resolves { videoFilePath }. Received as unknown and
-    // narrowed, so the wrong declaration is visible here instead of being hidden by a cast.
+    // narrowed, so the wrong declaration is visible here instead of being hidden by a cast. On
+    // Android this is also the only way to learn what a recording left that ended by itself: the
+    // call resolves its file or rejects with its error, once, with or without a preview running.
     const result = await this.invoke<unknown>('stopRecordVideo', undefined, () => this.plugin.stopRecordVideo());
 
     // The state is touched only if it still describes the recording this call set out to stop.
@@ -469,16 +532,29 @@ export class CameraHarnessService {
     if (result.record.outcome === 'rejected') {
       // If a start resolved in the meantime the state already says "recording"; leave that alone.
       if (current && this.recording() === 'stopping') {
-        const stillRecording = before === 'recording' && !/not running/i.test(result.record.error ?? '');
-        if (!stillRecording) {
-          this.recordingId = 0;
+        const error = result.record.error ?? '';
+        const over = RECORDING_IS_OVER.test(error);
+        if (STOP_ALREADY_WAITING.test(error)) {
+          // The stop that is waiting settles the state; this one changes nothing.
+          this.recording.set(before);
+        } else if (before === 'recording' && !over) {
+          // Not a message that says the recording is over: it is taken to be still running.
+          this.recording.set('recording');
+        } else {
+          this.recordingOver();
         }
-        this.recording.set(stillRecording ? before : 'idle');
+        if (over) {
+          // Nothing is left with the plugin either: it had nothing, or this call was given the error.
+          this.uncollectedRecording.set(null);
+        }
       }
     } else {
       if (current) {
-        this.recordingId = 0;
-        this.recording.set('idle');
+        this.recordingOver();
+        if (result.record.outcome === 'resolved') {
+          // The one outcome the plugin had is the file this call was given.
+          this.uncollectedRecording.set(null);
+        }
       }
       this.acceptVideo(result.value, result.record, 'stopRecordVideo', owner, token);
     }
@@ -500,11 +576,11 @@ export class CameraHarnessService {
     // Invalidate first, so nothing issued before the reset can publish a result or change the
     // recording state while stop() is awaited.
     this.clearResults();
-    this.endRecordingLifecycle();
+    this.endRecordingLifecycle(true);
 
     await this.stop();
 
-    this.endRecordingLifecycle();
+    this.endRecordingLifecycle(true);
     this.setSession('idle');
     this.flashModes.set(null);
     // Again, for anything issued and settled while stop() was awaited.
@@ -593,8 +669,9 @@ export class CameraHarnessService {
   }
 
   /**
-   * Asks the WebView for the microphone, which makes Capacitor request RECORD_AUDIO on Android.
-   * The plugin itself never requests it, so recording with audio needs this (or `adb pm grant`).
+   * Asks the WebView for the microphone. Not for Android: there the plugin asks for the microphone
+   * itself, at the first `startRecordVideo()` that records audio, and the app must not ask before
+   * it. The Live panel offers this on iOS and the web only.
    */
   public async requestMicrophone(): Promise<boolean> {
     try {
@@ -677,6 +754,20 @@ export class CameraHarnessService {
       this.stopPolling();
     } else if (this.sessionActive()) {
       this.startPolling();
+    }
+  }
+
+  /**
+   * To be called when the app is paused (Home, another app in front). On Android the plugin ends a
+   * running recording at that moment and keeps its outcome for the next `stopRecordVideo()`; the
+   * preview comes back by itself on resume. A start that is still pending is left to its own
+   * promise: the pause may be the plugin's microphone dialog, which ends nothing.
+   */
+  public appPaused(): void {
+    if (this.keepsRecordingOutcome && this.recording() === 'recording') {
+      this.recordingOver();
+      this.uncollectedRecording.set('app-paused');
+      this.note('the app was paused during a recording: the plugin keeps what it left for the next stopRecordVideo()');
     }
   }
 
@@ -799,6 +890,7 @@ export class CameraHarnessService {
             durationMs: afterMs,
             text: `rejected: ${errorMessage(late.error)}`,
           });
+          options.onLateReject?.();
         }
       });
     }
@@ -963,11 +1055,56 @@ export class CameraHarnessService {
     return token.epoch === this.recordingEpoch && token.id === this.recordingId;
   }
 
-  /** Ends whatever was recording: no start or stop issued before now may change the state again. */
-  private endRecordingLifecycle(): void {
+  /**
+   * Ends whatever was recording: no start or stop issued before now may change the state again.
+   * `previewStopped` is for the callers that stop the preview: on Android that ends a recording
+   * which was running and leaves its outcome with the plugin.
+   */
+  private endRecordingLifecycle(previewStopped = false): void {
+    if (previewStopped && this.keepsRecordingOutcome && this.recording() === 'recording') {
+      this.uncollectedRecording.set('preview-stopped');
+      this.note('the preview was stopped during a recording: the plugin keeps what it left for the next stopRecordVideo()');
+    }
     this.recordingEpoch++;
+    this.recordingOver();
+  }
+
+  /** The recording the state describes is over as far as the app knows; nothing owns the state now. */
+  private recordingOver(): void {
     this.recordingId = 0;
     this.recording.set('idle');
+    this.cancelMaxDurationTimer();
+  }
+
+  /**
+   * The plugin said that this recording started. By accepting it the plugin gave up an outcome
+   * that nobody had collected, and a `maxDuration` runs from about now.
+   */
+  private recordingAccepted(token: RecordingToken, options: RecordVideoOptions, callId: number): void {
+    this.uncollectedRecording.set(null);
+    this.cancelMaxDurationTimer();
+    const { maxDuration } = options;
+    if (!this.keepsRecordingOutcome || maxDuration === undefined || !(maxDuration > 0)) {
+      return;
+    }
+    this.maxDurationTimer = setTimeout(() => {
+      this.maxDurationTimer = undefined;
+      if (this.ownsRecording(token)) {
+        // Time has passed, and that is all the app knows: the plugin does not report the end, and
+        // only stopRecordVideo() says whether the recording left a file or an error.
+        this.uncollectedRecording.set('max-duration');
+        this.note(
+          `startRecordVideo() #${callId}: its maxDuration of ${maxDuration} ms has elapsed; the recording may have ended, and stopRecordVideo() collects what it left`,
+        );
+      }
+    }, maxDuration);
+  }
+
+  private cancelMaxDurationTimer(): void {
+    if (this.maxDurationTimer !== undefined) {
+      clearTimeout(this.maxDurationTimer);
+      this.maxDurationTimer = undefined;
+    }
   }
 
   private acceptVideo(
@@ -1000,8 +1137,7 @@ export class CameraHarnessService {
     // Lifecycle first, and whether or not the video will be shown: a file on the start promise
     // means that recording has ended. Only the recording the state still describes may say so.
     if (deliveredBy === 'startRecordVideo' && this.ownsRecording(token)) {
-      this.recordingId = 0;
-      this.recording.set('idle');
+      this.recordingOver();
     }
 
     if (publication !== 'published') {

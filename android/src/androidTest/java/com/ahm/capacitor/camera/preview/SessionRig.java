@@ -165,6 +165,11 @@ final class SessionRig implements AutoCloseable {
         }
     }
 
+    /** What the session is told instead of the last report of a recorder. */
+    interface RecorderReport {
+        androidx.camera.video.VideoRecordEvent.Finalize instead(androidx.camera.video.VideoRecordEvent.Finalize real);
+    }
+
     /** Chooses which of the still sizes a camera offers a bind may use. */
     interface SizesOnOffer {
         List<int[]> choose(List<int[]> offered);
@@ -181,6 +186,36 @@ final class SessionRig implements AutoCloseable {
             if (configuration == BindLadder.Configuration.I1 && failI1) {
                 throw new IllegalArgumentException("test: I1 cannot be bound");
             }
+            if (configuration == BindLadder.Configuration.R0 && failR0) {
+                throw new IllegalArgumentException("test: R0 cannot be bound");
+            }
+            if (configuration == BindLadder.Configuration.R1 && failR1) {
+                throw new IllegalArgumentException("test: R1 cannot be bound");
+            }
+        }
+
+        @Override
+        androidx.camera.video.PendingRecording enableAudio(androidx.camera.video.PendingRecording pending) {
+            audioRequests.incrementAndGet();
+            return audioIsNotGiven ? pending : super.enableAudio(pending);
+        }
+
+        @Override
+        androidx.camera.video.Recording startRecording(
+            androidx.camera.video.PendingRecording pending,
+            Executor executor,
+            androidx.core.util.Consumer<androidx.camera.video.VideoRecordEvent> listener
+        ) {
+            recorderStarts.incrementAndGet();
+            RuntimeException failure = recorderStartFailure;
+            if (failure != null) {
+                throw failure;
+            }
+            return super.startRecording(pending, executor, (event) -> {
+                RecorderReport change = recorderReport;
+                boolean last = event instanceof androidx.camera.video.VideoRecordEvent.Finalize;
+                listener.accept(change != null && last ? change.instead((androidx.camera.video.VideoRecordEvent.Finalize) event) : event);
+            });
         }
 
         @Override
@@ -621,6 +656,24 @@ final class SessionRig implements AutoCloseable {
     // Seams.
     volatile boolean failI0;
     volatile boolean failI1;
+    /** The two steps of the recording ladder: Preview + VideoCapture + ImageCapture, and without the last. */
+    volatile boolean failR0;
+    volatile boolean failR1;
+    /** Thrown instead of starting the recorder: a recorder that cannot be started. */
+    volatile RuntimeException recorderStartFailure;
+    /**
+     * A recording that asks for audio is started without: the recorder then says at its end that
+     * it had none. The test APK has no microphone permission, so there is no other way to one.
+     */
+    volatile boolean audioIsNotGiven;
+    /** How often the session gave a recording its audio, or was told that it did. */
+    final AtomicInteger audioRequests = new AtomicInteger();
+    /** Changes the last report of the next recorders on its way to the session's own listener; null passes it on. */
+    volatile RecorderReport recorderReport;
+    /** How often the session asked a recorder to start. */
+    final AtomicInteger recorderStarts = new AtomicInteger();
+    /** Who the next session tells about recordings; null for a session that nobody records with. */
+    volatile CameraXPreviewSession.RecordingListener recordingListener;
     volatile Integer rotationOverride;
     volatile StillImageProcessor.Io io;
     /**
@@ -705,6 +758,9 @@ final class SessionRig implements AutoCloseable {
     void start(final CameraXPreviewSession.Config config) {
         onMain(() -> {
             session = new CameraXPreviewSession(activity, activity.root(), activity.page(), config, listener, hooks);
+            if (recordingListener != null) {
+                session.setRecordingListener(recordingListener);
+            }
             startCalledAtMs = SystemClock.uptimeMillis();
             session.start(true);
             startReturnedAtMs = SystemClock.uptimeMillis();
