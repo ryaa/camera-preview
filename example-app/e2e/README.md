@@ -518,6 +518,23 @@ the first; the others are `recording-silent`, `recording-limit`, `recording-prev
   second start waits for the answer to the first request: "Don't allow" is not taken for its own
   answer - it asks again - and "While using the app" serves it without another dialog. It needs
   the same `pm` commands as `recording-permission`.
+
+  That is what the plugin answers when the main thread runs all three calls before the dialog
+  pauses the activity - the *early* order, which the case is written for. A call that Capacitor has
+  received before the pause can still be run after it; the camera is retired by then, and a second
+  start that is run then is answered "Camera is not running", as any start without a camera - the
+  *late* order. The page cannot choose between the two, so each scenario is first told which one
+  it ran in (`lib/permission-overlap.mjs`): from where the controller's line about the second start
+  stands among the session's lines "host paused" and "retired g…", in the log of that scenario, one
+  process and one session - never from how the promise of that start ended. The early order is
+  judged as before. The late order has rules of its own - the three answers, the dialog's answer
+  ignored once with no recording, request or dialog for it, an idle controller, and a start made
+  when the preview is back that asks again after a denial, does not after a grant, and records - and
+  with all of them it is reported as `precondition not met — late admission`: a status of its own,
+  counted by itself and never as passed. With one of them broken it fails. An order the log does
+  not prove (lines missing, of two processes or sessions, or contradicting each other) fails the
+  early check with the reason in its observation. The same two orders are made on purpose, with
+  barriers, by the instrumented `CameraPreviewMicrophoneDialogTest`.
 - **`recording-undeclared`** needs a build of the app without `RECORD_AUDIO` in its manifest and
   is skipped on any other.
 - **`recording-ui`** uses the page's own buttons: record, stop, play the result, collect a

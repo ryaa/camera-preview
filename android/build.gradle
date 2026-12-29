@@ -46,6 +46,14 @@ android {
         abortOnError = false
     }
 
+    sourceSets {
+        // The test APK of CameraPreviewMicrophoneDialogTest is built on request only
+        // (-PcameraPreviewMicrophoneDialogTests): it declares RECORD_AUDIO, which the ordinary
+        // test APK must not. Nothing of the library changes with it.
+        if (project.hasProperty('cameraPreviewMicrophoneDialogTests')) {
+            androidTestDebug.manifest.srcFile 'src/androidTestMicrophoneDialog/AndroidManifest.xml'
+        }
+    }
 }
 
 repositories {

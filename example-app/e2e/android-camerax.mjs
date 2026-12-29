@@ -89,6 +89,7 @@ import { classifyFraming, loadExceptions, overflowOf } from './lib/framing.mjs';
 import { compareMarks, compareWithControls, findMarks, marksInPart, mirrored, oriented, withoutExif } from './lib/landmarks.mjs';
 import { coarse, middlePart, unlikeness } from './lib/likeness.mjs';
 import { describeMicrophone, manageMicrophone } from './lib/microphone.mjs';
+import { LATE_ADMISSION, judgeLateAdmission, overlapAdmission } from './lib/permission-overlap.mjs';
 import { boundingBox, colorVariety, cropImage, decodePng, encodePng, isColor, isNotColor } from './lib/png.mjs';
 import { CYCLES, END_OF_LIST, collectRecordingCycles, describeEnd, describeGrowth, fileNameOf, judgeSettlements, linesAfterMark, rawGrowth, readProcess, recorderLedger, recordingStory, reportRecordingCycles } from './lib/recording.mjs';
 import { createReport } from './lib/report.mjs';
@@ -4288,6 +4289,97 @@ defineCase('recording-permission', 'The microphone permission, asked for by the 
   await t.stop();
 });
 
+/**
+ * A scenario of recording-permission-overlap in the order it is not written for: the stop and the
+ * second start were made before the dialog of the first start paused the activity, and run when the
+ * camera had been retired for it. The second start is then answered as any start without a camera,
+ * and the answer of the dialog is nobody's. What that order requires is checked here; with all of
+ * it the scenario is reported as `precondition not met — late admission`, by itself and not as a
+ * pass, and with any of it broken it fails.
+ */
+async function lateAdmission(t, { answer, title, ledger, first, cancel, firstDialog, admission }) {
+  const denied = answer === 'denied';
+  const ignored = /a microphone permission answer with no recording waiting for it; ignored/;
+  const asks = /recording #\d+ asks for the microphone/;
+  const second = ledger.add('starts', await pendingCall('second', 5000));
+  const answerTapped = isPermissionDialog(firstDialog) ? device.tapByText(denied ? /^Don.t allow$/i : /^While using the app$/i) : null;
+  await awaitFocus((focus) => !isPermissionDialog(focus));
+  const readyAgainMs = await awaitReady(6000);
+  // Read before anything else is asked of the plugin.
+  const beforeFresh = {
+    answersIgnored: ledger.lines(ignored).length,
+    accepted: ledger.story().recordings.length,
+    requests: ledger.lines(asks).length,
+    dialogUp: isPermissionDialog(windowFocus()),
+    microphoneGranted: microphone().state().granted,
+  };
+  const idleStop = (await ledger.stop()).record;
+  const idleSample = await plugin('captureSample', { quality: 85 }, 5000);
+
+  // A start of the page now that the preview is back.
+  await beginCall('fresh', 'startRecordVideo', {});
+  let freshFocus = null;
+  let freshTapped = null;
+  if (denied) {
+    // The system has an answer for the cancelled start only: this one is asked about.
+    freshFocus = await awaitFocus(isPermissionDialog);
+    freshTapped = isPermissionDialog(freshFocus) ? device.tapByText(/^While using the app$/i) : null;
+  }
+  const fresh = ledger.add('starts', await pendingCall('fresh', 15_000));
+  const startedAt = Date.now();
+  if (!denied) {
+    freshFocus = windowFocus();
+  }
+  const story = ledger.story();
+  const freshRecording = story.recordings.length === 2 ? { audio: story.recordings[1].audio, states: story.recordings[1].states } : null;
+  const afterFresh = { accepted: story.recordings.length, requests: ledger.lines(asks).length, answersIgnored: ledger.lines(ignored).length };
+  await sleep(1500);
+  const stopAt = Date.now();
+  const stopped = await ledger.stop();
+  await awaitReady(5000);
+
+  const verdict = judgeLateAdmission(
+    { answer, first, cancel, second, answerTapped, readyAgainMs, beforeFresh, idleStop, idleSample, fresh, freshDialogUp: isPermissionDialog(freshFocus), freshTapped, freshRecording, afterFresh, freshStop: stopped.record },
+    { cancelled: REC.CANCELLED, nothing: REC.NOTHING, notRunning: NOT_RUNNING, sampleRefused: REC.SAMPLE },
+  );
+  const entry = {
+    id: answer,
+    title: `${title}. The first start rejects "${REC.CANCELLED}" and the stop "${REC.NOTHING}". In the late order - the second start run after the camera was retired for the dialog - it rejects "${NOT_RUNNING}" instead, the answer is ignored once, and a start made when the preview is back records with audio`,
+    actual: {
+      admission,
+      violated: verdict.violated,
+      firstDialog,
+      answerTapped,
+      first: brief(first),
+      cancel: brief(cancel),
+      second: brief(second),
+      readyAgainMs,
+      beforeFresh,
+      idleStop: brief(idleStop),
+      idleSample: brief(idleSample),
+      freshFocus,
+      freshTapped,
+      fresh: brief(fresh),
+      freshRecording,
+      afterFresh,
+      freshStop: stopped.record.error ?? fileNameOf(stopped.path),
+      microphone: describeMicrophone(microphone().state()),
+    },
+  };
+  if (verdict.held) {
+    t.skip({ ...entry, status: LATE_ADMISSION, reason: `${admission.reason}; everything that order requires held` });
+  } else {
+    t.check({ ...entry, pass: false });
+  }
+  if (fresh.outcome === 'resolved') {
+    const laidOut = size(boundLine().R);
+    const elapsed = (stopAt - startedAt) / 1000;
+    await judgeRecording(t, `file-${answer}`, stopped.path, { audio: true, seconds: [Math.max(0.5, elapsed - 0.5), elapsed + 1.0], aspect: laidOut ? laidOut.width / laidOut.height : null });
+  }
+  ledger.settled(`settled-once-${answer}`);
+  await t.stop();
+}
+
 defineCase('recording-permission-overlap', 'A start that is cancelled while its microphone request is on its way, and another start right behind it: the second one gets an answer of its own (REC-E06)', async (t) => {
   // The page makes the three calls in one turn, before the dialog of the first start is there: the
   // system has one permission dialog at a time and turns a second request away at once.
@@ -4310,6 +4402,16 @@ defineCase('recording-permission-overlap', 'A start that is cancelled while its 
     const firstDialog = await awaitFocus(isPermissionDialog);
     const first = ledger.add('starts', await pendingCall('first'));
     const cancel = ledger.add('stops', await pendingCall('cancel'));
+    // In which order the main thread ran the three calls and the pause that the dialog brings: read
+    // from the plugin's log of this scenario while the dialog is still up, never from how the second
+    // start ended. A call that Capacitor received before the pause can be run after the camera was
+    // retired for it; the retirement is the last line the order is told from.
+    await awaitLog(ledger.mark, /retired g\d+/, 6000);
+    const admission = overlapAdmission(ledger.lines(/./));
+    if (admission.order === 'late') {
+      await lateAdmission(t, { answer, title, ledger, first, cancel, firstDialog, admission });
+      continue;
+    }
     const firstTap = isPermissionDialog(firstDialog) ? device.tapByText(answer === 'denied' ? /^Don.t allow$/i : /^While using the app$/i) : null;
     let secondDialog = null;
     let secondTap = null;
@@ -4330,6 +4432,8 @@ defineCase('recording-permission-overlap', 'A start that is cancelled while its 
       id: answer,
       title: `${title}. The first start rejects "${REC.CANCELLED}" and the stop "${REC.NOTHING}"`,
       pass:
+        // An order that the log does not prove is not this one, whatever the calls were answered.
+        admission.order === 'early' &&
         firstTap !== null &&
         rejectedWith(first, REC.CANCELLED) &&
         rejectedWith(cancel, REC.NOTHING) &&
@@ -4338,7 +4442,7 @@ defineCase('recording-permission-overlap', 'A start that is cancelled while its 
         recordings.at(-1).audio === true &&
         sameJson(recordings.at(-1).states, ['AWAITING_PERMISSION', 'PREPARING', 'STARTING', 'RECORDING']) &&
         (answer === 'denied' ? whileAsked === 'pending' && secondTap !== null && requests === 2 : requests === 1),
-      actual: { firstDialog, firstTap, first: brief(first), cancel: brief(cancel), secondDialog, whileAsked, secondTap, second: brief(second), requests, states: recordings.map((recording) => recording.states), microphone: describeMicrophone(microphone().state()) },
+      actual: { admission, firstDialog, firstTap, first: brief(first), cancel: brief(cancel), secondDialog, whileAsked, secondTap, second: brief(second), requests, states: recordings.map((recording) => recording.states), microphone: describeMicrophone(microphone().state()) },
     });
     await sleep(1500);
     const stopAt = Date.now();

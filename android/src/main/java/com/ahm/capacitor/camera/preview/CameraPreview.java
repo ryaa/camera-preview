@@ -59,6 +59,8 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
 
     static final String ERROR_NOT_RUNNING = "Camera is not running";
 
+    static final String ERROR_ALREADY_STOPPED = "camera already stopped";
+
     static final String ERROR_FLASH_MODE_MISSING = "flashMode required parameter is missing";
 
     // Pending Capacitor calls. Each slot is claimed atomically so a second request can never
@@ -86,8 +88,9 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
      * of them is emptied by the destruction, the view that holds the WebView outlives it, and a
      * host may give this plugin object to the bridge of its next activity while something is still
      * in them. So a call takes this with it when it arrives ({@link #hostOfACall()}), and whatever
-     * would save the call, ask for a permission, change the host or make a session asks first, on
-     * the main thread, where this is set, whether it is still the same ({@link #rejectUnlessFor}).
+     * would save the call, ask for a permission, change the host, or make, use or end a session
+     * asks first, on the main thread, where this is set, whether it is still the same
+     * ({@link #rejectUnlessFor}): the session of now is the next page's, not the caller's.
      */
     private volatile Object liveHost;
 
@@ -153,6 +156,7 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
 
     @PluginMethod
     public void flip(final PluginCall call) {
+        final Object callHost = hostOfACall();
         // The switch and its admission check both run on the main thread, which owns the session.
         bridge
             .getActivity()
@@ -160,6 +164,10 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
                 new Runnable() {
                     @Override
                     public void run() {
+                        // The preview of the page that sent this call ended with its activity.
+                        if (rejectUnlessFor(callHost, call, ERROR_NOT_RUNNING)) {
+                            return;
+                        }
                         CameraXPreviewSession activeSession = session;
                         if (activeSession == null) {
                             call.reject(ERROR_NOT_RUNNING);
@@ -210,12 +218,16 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
      */
     @PluginMethod
     public void setOpacity(final PluginCall call) {
+        final Object callHost = hostOfACall();
         bridge
             .getActivity()
             .runOnUiThread(
                 new Runnable() {
                     @Override
                     public void run() {
+                        if (rejectUnlessFor(callHost, call, ERROR_NOT_RUNNING)) {
+                            return;
+                        }
                         CameraXPreviewSession activeSession = session;
                         if (activeSession == null || !activeSession.hasCamera()) {
                             call.reject(ERROR_NOT_RUNNING);
@@ -230,12 +242,16 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
 
     @PluginMethod
     public void capture(final PluginCall call) {
+        final Object callHost = hostOfACall();
         bridge
             .getActivity()
             .runOnUiThread(
                 new Runnable() {
                     @Override
                     public void run() {
+                        if (rejectUnlessFor(callHost, call, ERROR_NOT_RUNNING)) {
+                            return;
+                        }
                         CameraXPreviewSession activeSession = session;
                         if (activeSession == null || !activeSession.hasCamera()) {
                             call.reject(ERROR_NOT_RUNNING);
@@ -275,6 +291,7 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
 
     @PluginMethod
     public void captureSample(final PluginCall call) {
+        final Object callHost = hostOfACall();
         // Like capture(): the admission and the request both run on the main thread, which owns
         // the session.
         bridge
@@ -283,6 +300,9 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
                 new Runnable() {
                     @Override
                     public void run() {
+                        if (rejectUnlessFor(callHost, call, ERROR_NOT_RUNNING)) {
+                            return;
+                        }
                         CameraXPreviewSession activeSession = session;
                         if (activeSession == null) {
                             call.reject(ERROR_NOT_RUNNING);
@@ -332,12 +352,19 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
 
     @PluginMethod
     public void stop(final PluginCall call) {
+        final Object callHost = hostOfACall();
         bridge
             .getActivity()
             .runOnUiThread(
                 new Runnable() {
                     @Override
                     public void run() {
+                        // From a page whose activity is gone: its preview was closed with that
+                        // activity. What runs or starts now, if anything, is the next page's: none
+                        // of its calls is settled here, and its session is not looked at.
+                        if (rejectUnlessFor(callHost, call, ERROR_ALREADY_STOPPED)) {
+                            return;
+                        }
                         // Settle anything still in flight so no JavaScript promise hangs forever.
                         rejectPendingCall(cameraStartCallbackId, "camera stopped before the preview was ready");
                         rejectPendingCall(cameraFlipCallbackId, "camera stopped before the camera flip completed");
@@ -363,7 +390,7 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
 
                             call.resolve();
                         } else {
-                            call.reject("camera already stopped");
+                            call.reject(ERROR_ALREADY_STOPPED);
                         }
                     }
                 }
@@ -377,12 +404,16 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
      */
     @PluginMethod
     public void getSupportedFlashModes(final PluginCall call) {
+        final Object callHost = hostOfACall();
         bridge
             .getActivity()
             .runOnUiThread(
                 new Runnable() {
                     @Override
                     public void run() {
+                        if (rejectUnlessFor(callHost, call, ERROR_NOT_RUNNING)) {
+                            return;
+                        }
                         CameraXPreviewSession activeSession = session;
                         if (activeSession == null || !activeSession.hasCamera()) {
                             call.reject(ERROR_NOT_RUNNING);
@@ -407,12 +438,16 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
      */
     @PluginMethod
     public void setFlashMode(final PluginCall call) {
+        final Object callHost = hostOfACall();
         bridge
             .getActivity()
             .runOnUiThread(
                 new Runnable() {
                     @Override
                     public void run() {
+                        if (rejectUnlessFor(callHost, call, ERROR_NOT_RUNNING)) {
+                            return;
+                        }
                         CameraXPreviewSession activeSession = session;
                         if (activeSession == null || !activeSession.hasCamera()) {
                             call.reject(ERROR_NOT_RUNNING);
@@ -517,6 +552,11 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
 
     @PermissionCallback
     private void handleCameraPermissionResult(PluginCall call) {
+        if (call == null) {
+            // Capacitor passes on what it has saved for the answer, and that can be nothing.
+            Logger.debug(getLogTag(), "a camera permission answer without a call; ignored");
+            return;
+        }
         if (PermissionState.GRANTED.equals(getPermissionState(CAMERA_PERMISSION_ALIAS))) {
             // On the main thread. The bridge that saved the call for this answer is the one that
             // passes it on, so the activity of now is the one that asked, or is gone.

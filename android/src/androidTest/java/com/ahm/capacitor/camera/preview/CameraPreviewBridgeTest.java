@@ -7,6 +7,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+import android.Manifest;
 import android.app.Instrumentation;
 import android.content.pm.ActivityInfo;
 import android.os.Looper;
@@ -22,14 +23,21 @@ import com.getcapacitor.Bridge;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.MessageHandler;
 import com.getcapacitor.PermissionState;
+import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.InputStream;
+import java.io.PrintStream;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeSet;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -55,6 +63,12 @@ import org.junit.runners.MethodSorters;
 public class CameraPreviewBridgeTest {
 
     private static final long SETTLE_MS = 20_000L;
+
+    /** The longest a plugin thread is held by a test: longer than anything the test does meanwhile. */
+    private static final long HOLD_S = 60L;
+
+    /** What a {@code stop()} without a preview has always been answered. */
+    private static final String ALREADY_STOPPED = "camera already stopped";
     private static final String STILL_THREAD = "camera-preview-still";
 
     /** Where the call is when the activity is destroyed. */
@@ -236,8 +250,12 @@ public class CameraPreviewBridgeTest {
     }
 
     private static boolean await(CountDownLatch latch) {
+        return await(latch, 10L);
+    }
+
+    private static boolean await(CountDownLatch latch, long seconds) {
         try {
-            return latch.await(10, TimeUnit.SECONDS);
+            return latch.await(seconds, TimeUnit.SECONDS);
         } catch (InterruptedException exception) {
             Thread.currentThread().interrupt();
             return false;
@@ -600,6 +618,475 @@ public class CameraPreviewBridgeTest {
             );
         }
         kept.cameraPermission = null;
+    }
+
+    // ------------------------------------------------------------------ the calls that work on a session
+
+    /**
+     * A {@code stop()} of the old page that the plugin gets to see only when the next page has a
+     * preview: that preview is not the one it was sent to stop.
+     */
+    @Test
+    public void cb10_anOldStopLeavesTheReadyPreviewOfTheNextPageAlone() throws Exception {
+        aReadyPreview("the old page", startOptionsOfAPage());
+        final Bridge former = bridge;
+        final Call old = call("stop", new JSObject());
+        Runnable release = theNextBridgeHasThePluginBefore("an old stop", old);
+        final CameraXPreviewSession fresh = aReadyPreview("the next page", startOptionsOfAPage());
+
+        assertAnOldCallChangesNothing("an old stop, a ready preview", release, old, ALREADY_STOPPED, fresh, former);
+
+        // The page's own stop is the one that ends it, and the page goes on as any other.
+        assertEquals("resolved", sent("stop").await());
+        assertEnded("the next page's own stop", fresh);
+        assertEquals(childrenBefore, (int) onMain(() -> parent.getChildCount()));
+        aPreviewStartsRecordsAndStops();
+    }
+
+    /** The same stop while the next page waits for its preview: its start is neither answered nor ended by it. */
+    @Test
+    public void cb11_anOldStopLeavesTheStartThatTheNextPageWaitsForAlone() throws Exception {
+        aReadyPreview("the old page", startOptionsOfAPage());
+        final Bridge former = bridge;
+        final Call old = call("stop", new JSObject());
+        Runnable release = theNextBridgeHasThePluginBefore("an old stop", old);
+        // In the background a start waits, with its session, for the resume (cb06).
+        scenario.moveToState(androidx.lifecycle.Lifecycle.State.STARTED);
+        final Call start = call("start", startOptionsOfAPage());
+        send(start);
+        final CountDownLatch looked = new CountDownLatch(1);
+        bridge.execute(looked::countDown);
+        assertTrue("the plugin thread of the next bridge has passed the start on", await(looked));
+        onMain(() -> null);
+        final CameraXPreviewSession waiting = session();
+        assertNotNull("the start of the next page has its session", waiting);
+        assertTrue("and waits for the resume: " + start.settled, start.settled.isEmpty());
+        assertEquals("it is the call the plugin waits with", Collections.singletonList("start"), onMain(this::waitingCalls));
+        assertNotNull("and it is saved", onMain(() -> bridge.getSavedCall(start.getCallbackId())));
+
+        assertAnOldCallChangesNothing("an old stop, a start that waits", release, old, ALREADY_STOPPED, waiting, former);
+        assertTrue("the start still waits: " + start.settled, start.settled.isEmpty());
+
+        scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED);
+        assertEquals("resolved", start.await());
+        assertTrue("with the session it had", session() == waiting && onMain(() -> waiting.isPreviewReady()));
+        assertEquals("resolved", sent("stop").await());
+        assertEquals("the start was answered once", Collections.singletonList("resolved"), new ArrayList<>(start.settled));
+        assertEnded("the next page's own stop", waiting);
+        aPreviewStartsRecordsAndStops();
+    }
+
+    @Test
+    public void cb12_anOldFlipIsNotServedByTheNextPage() throws Exception {
+        anOldCallMeetsTheReadyPreviewOfTheNextPage("flip", new JSObject());
+        assertEquals("the page's own flip", "resolved", sent("flip").await());
+        assertEquals("resolved", sent("stop").await());
+    }
+
+    @Test
+    public void cb13_anOldSetOpacityIsNotServedByTheNextPage() throws Exception {
+        JSObject half = new JSObject();
+        half.put("opacity", 0.5);
+        final CameraXPreviewSession fresh = anOldCallMeetsTheReadyPreviewOfTheNextPage("setOpacity", half);
+        assertEquals("the preview of the next page is as opaque as it was", 1f, (float) onMain(() -> fresh.snapshot().viewAlpha), 0f);
+        Call own = call("setOpacity", half);
+        send(own);
+        assertEquals("the page's own setOpacity", "resolved", own.await());
+        assertEquals("is the one that changes it", 0.5f, (float) onMain(() -> fresh.snapshot().viewAlpha), 0f);
+        assertEquals("resolved", sent("stop").await());
+    }
+
+    @Test
+    public void cb14_anOldCaptureIsNotServedByTheNextPage() throws Exception {
+        anOldCallMeetsTheReadyPreviewOfTheNextPage("capture", new JSObject());
+        int picturesBefore = onMain(this::resultFiles);
+        String picture = sent("capture").await();
+        assertTrue("the page's own capture: " + brief(picture), picture.startsWith("resolved {\"value\":"));
+        assertEquals("makes the one picture there is", picturesBefore + 1, (int) onMain(this::resultFiles));
+        assertEquals("resolved", sent("stop").await());
+    }
+
+    @Test
+    public void cb15_anOldCaptureSampleIsNotServedByTheNextPage() throws Exception {
+        anOldCallMeetsTheReadyPreviewOfTheNextPage("captureSample", new JSObject());
+        String sample = sent("captureSample").await();
+        assertTrue("the page's own captureSample: " + brief(sample), sample.startsWith("resolved {\"value\":"));
+        assertEquals("resolved", sent("stop").await());
+    }
+
+    @Test
+    public void cb16_anOldGetSupportedFlashModesIsNotServedByTheNextPage() throws Exception {
+        anOldCallMeetsTheReadyPreviewOfTheNextPage("getSupportedFlashModes", new JSObject());
+        String modes = sent("getSupportedFlashModes").await();
+        assertTrue("the page's own getSupportedFlashModes: " + modes, modes.startsWith("resolved {\"result\":["));
+        assertEquals("resolved", sent("stop").await());
+    }
+
+    @Test
+    public void cb17_anOldSetFlashModeIsNotServedByTheNextPage() throws Exception {
+        JSObject on = new JSObject();
+        on.put("flashMode", "on");
+        anOldCallMeetsTheReadyPreviewOfTheNextPage("setFlashMode", on);
+        Call own = call("setFlashMode", on);
+        send(own);
+        // What a lens answers depends on its flash unit; that it is asked does not.
+        String answer = own.await();
+        assertFalse(
+            "the page's own setFlashMode is its lens's to answer: " + answer,
+            answer.equals("rejected " + CameraPreview.ERROR_NOT_RUNNING)
+        );
+        assertEquals("resolved", sent("stop").await());
+        assertEquals("once: " + own.settled, 1, own.settled.size());
+    }
+
+    /**
+     * Capacitor calls the permission callback with the call it saved for the answer, and it has
+     * none when the answer comes to a bridge that did not ask. The callback is called here as
+     * Capacitor calls it then: with null.
+     */
+    @Test
+    public void cb18_aCameraPermissionAnswerWithoutACallThrowsNothingAndChangesNothing() throws Exception {
+        aPermissionAnswerWithoutACall(false);
+    }
+
+    /**
+     * The same through Capacitor's own step from the answer to the callback
+     * ({@code Plugin.triggerPermissionCallback}). It catches what the callback throws and prints
+     * it, so to a caller a callback that failed there looks like one that did not: what it printed
+     * is read.
+     */
+    @Test
+    public void cb19_capacitorsAnswerWithoutASavedCallFindsACallbackThatDoesNotThrow() throws Exception {
+        aPermissionAnswerWithoutACall(true);
+    }
+
+    /**
+     * The seven calls of cb10 to cb17 on the other queue: the old plugin thread has passed them on,
+     * and their step on the main thread comes when the next bridge has the plugin (as in cb09,
+     * {@code ON_THE_MAIN_THREAD}). The next page cannot have a session by then, so each is answered
+     * as it always was without one, once, and none is kept.
+     */
+    @Test
+    public void cb20_theOldCallsThatWaitOnTheMainThreadAreAnsweredOnceAndFindNoSession() throws Exception {
+        final CameraXPreviewSession gone = aReadyPreview("the old page", new JSObject());
+        final PluginUnderTest kept = plugin;
+        final Bridge former = bridge;
+        JSObject half = new JSObject();
+        half.put("opacity", 0.5);
+        JSObject on = new JSObject();
+        on.put("flashMode", "on");
+        final Call[] old = {
+            call("flip", new JSObject()),
+            call("setOpacity", half),
+            call("capture", new JSObject()),
+            call("captureSample", new JSObject()),
+            call("stop", new JSObject()),
+            call("getSupportedFlashModes", new JSObject()),
+            call("setFlashMode", on)
+        };
+        final CountDownLatch passed = new CountDownLatch(1);
+        final AtomicReference<Boolean> inTime = new AtomicReference<>(false);
+        activity.atDestroy = () -> {
+            PluginHostActivity.next = kept;
+            for (Call call : old) {
+                former.callPluginMethod("CameraPreview", call.getMethodName(), call);
+            }
+            former.execute(passed::countDown);
+            inTime.set(await(passed));
+        };
+        scenario.recreate();
+        assertTrue("the plugin thread had passed the calls on before the bridge was told", inTime.get());
+        adopt();
+        assertTrue("the same object, with another bridge", plugin == kept && bridge != former);
+        onMain(() -> null);
+
+        assertEnded("the old page's preview", gone);
+        assertNothingStarted("the next page");
+        for (final Call call : old) {
+            String message = "stop".equals(call.getMethodName()) ? ALREADY_STOPPED : CameraPreview.ERROR_NOT_RUNNING;
+            assertSettledOnceAndNotSaved("on the main thread", call, "rejected " + message);
+            assertNull(
+                call.getMethodName() + " is not saved by the bridge that is gone",
+                onMain(() -> former.getSavedCall(call.getCallbackId()))
+            );
+        }
+        assertEquals("the plugin waits with no call", Collections.emptyList(), onMain(this::waitingCalls));
+        aPreviewStartsRecordsAndStops();
+    }
+
+    /**
+     * A call of the old page that works on a session, kept on the old bridge's plugin thread until
+     * the next page has a preview that it could work on.
+     *
+     * @return the preview of the next page, which the call has left as it was
+     */
+    private CameraXPreviewSession anOldCallMeetsTheReadyPreviewOfTheNextPage(String method, JSObject options) throws Exception {
+        // The old page could make the call: it has a preview of its own.
+        aReadyPreview("the old page", startOptionsOfAPage());
+        final Bridge former = bridge;
+        final Call old = call(method, options);
+        Runnable release = theNextBridgeHasThePluginBefore("an old " + method, old);
+        final CameraXPreviewSession fresh = aReadyPreview("the next page", startOptionsOfAPage());
+        assertAnOldCallChangesNothing("an old " + method, release, old, CameraPreview.ERROR_NOT_RUNNING, fresh, former);
+        return fresh;
+    }
+
+    /**
+     * Sends {@code old} through the bridge of this activity while its plugin thread is kept busy,
+     * destroys the activity and has the bridge of the next one load the same plugin object: the
+     * calls are where cb09 has them with {@code ON_THE_PLUGIN_THREAD}, and stay there for as long
+     * as the test needs - until the next page has a preview, or waits for one.
+     *
+     * @return lets the old plugin thread go on, and returns when it and the main thread have run
+     *         everything the calls had queued
+     */
+    private Runnable theNextBridgeHasThePluginBefore(final String label, final Call... old) {
+        final PluginUnderTest kept = plugin;
+        final Bridge former = bridge;
+        final CountDownLatch held = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final CountDownLatch passed = new CountDownLatch(1);
+        former.execute(() -> {
+            held.countDown();
+            await(release, HOLD_S);
+        });
+        for (Call call : old) {
+            former.callPluginMethod("CameraPreview", call.getMethodName(), call);
+        }
+        former.execute(passed::countDown);
+        assertTrue(label + ": the plugin thread of the old bridge is kept busy", await(held));
+        scenario.moveToState(androidx.lifecycle.Lifecycle.State.DESTROYED);
+        PluginHostActivity.next = kept;
+        launch();
+        assertTrue(label + ": the same object, with another bridge", plugin == kept && bridge != former);
+        return () -> {
+            for (Call call : old) {
+                assertTrue(label + ": not looked at until now: " + call.settled, call.settled.isEmpty());
+            }
+            assertEquals(label + ": the old plugin thread was kept until now", 1L, passed.getCount());
+            release.countDown();
+            assertTrue(label + ": the old plugin thread ran what was queued on it", await(passed));
+            // Behind everything the calls posted to the main thread.
+            onMain(() -> null);
+        };
+    }
+
+    /**
+     * What a call of the page before leaves when the next bridge had the plugin before the call was
+     * looked at: its own answer, once, in its own step of the main thread - and nothing else. The
+     * preview of the next page, its view, the calls the plugin waits with and the calls both
+     * bridges have saved are what they were.
+     */
+    private void assertAnOldCallChangesNothing(
+        String label,
+        Runnable release,
+        final Call old,
+        String message,
+        CameraXPreviewSession page,
+        Bridge former
+    ) {
+        final String before = stateOf(page, bridge, former);
+        release.run();
+        List<String> atOnce = new ArrayList<>(old.settled);
+        // Only a call that was let through is still on its way now. Its end is waited for, so that
+        // what it did to the page is in what is compared.
+        long deadline = SystemClock.uptimeMillis() + SETTLE_MS;
+        while (old.settled.isEmpty() && SystemClock.uptimeMillis() < deadline) {
+            SystemClock.sleep(20L);
+        }
+        onMain(() -> null);
+        final String after = stateOf(page, bridge, former);
+
+        List<String> expected = Collections.singletonList("rejected " + message);
+        List<String> wrong = new ArrayList<>();
+        if (!atOnce.equals(expected)) {
+            wrong.add("its answer in its step of the main thread was " + brief(atOnce.toString()));
+        }
+        if (!new ArrayList<>(old.settled).equals(expected)) {
+            wrong.add("its answers are " + brief(old.settled.toString()));
+        }
+        if (!before.equals(after)) {
+            wrong.add("the next page was [" + before + "] and is [" + after + "]");
+        }
+        assertTrue(label + ": one \"" + message + "\" and nothing else was expected, but " + wrong, wrong.isEmpty());
+    }
+
+    /**
+     * Everything of a page's preview that a call can change, and of the plugin and its bridges that
+     * a call can leave behind, read in one step of the main thread. {@code page} is the session
+     * the plugin is expected to have, null for none.
+     */
+    private String stateOf(final CameraXPreviewSession page, final Bridge... bridges) {
+        return onMain(() -> {
+            StringBuilder text = new StringBuilder();
+            if (page == null) {
+                text.append(session() == null ? "no session" : "A SESSION");
+            } else {
+                CameraXPreviewSession.Snapshot now = page.snapshot();
+                text.append(session() == page ? "the plugin's session" : "NOT THE PLUGIN'S SESSION");
+                text.append(", generation ").append(now.generation).append('.').append(now.slot);
+                text.append(now.front ? ", front lens" : ", rear lens");
+                text.append(now.ready ? ", ready" : ", not ready");
+                text.append(", alpha ").append(now.viewAlpha).append(" of ").append(now.opacity);
+                text.append(", flash ").append(now.flashMode).append(now.flashChangePending ? " (changing)" : "");
+                text.append(", shutter calls ").append(now.shutterCalls).append(now.captureParked ? " (one waits)" : "");
+                text
+                    .append(", pictures of the view ")
+                    .append(now.viewPicturesEver)
+                    .append(now.sampleInFlight ? " (a sample is on its way)" : "");
+                text.append(", container at ").append(now.containerIndex);
+            }
+            text.append(", views ").append(parent.getChildCount());
+            text.append(", orientation ").append(activity.getRequestedOrientation());
+            text.append(", pictures ").append(resultFiles());
+            text.append(", camera requests ").append(plugin.cameraRequests);
+            text.append(", the plugin waits with ").append(waitingCalls());
+            for (Bridge each : bridges) {
+                text.append(", saved ").append(savedCallsOf(each));
+            }
+            return text.toString();
+        });
+    }
+
+    /** The calls the plugin keeps the id of, to answer them later. */
+    private List<String> waitingCalls() throws ReflectiveOperationException {
+        List<String> waiting = new ArrayList<>();
+        for (String name : new String[] {
+            "cameraStartCallbackId",
+            "cameraFlipCallbackId",
+            "captureCallbackId",
+            "snapshotCallbackId",
+            "flashModeCallbackId"
+        }) {
+            Field field = CameraPreview.class.getDeclaredField(name);
+            field.setAccessible(true);
+            PendingCallSlot slot = (PendingCallSlot) field.get(plugin);
+            if (slot.isPending()) {
+                waiting.add(slot.getName());
+            }
+        }
+        return waiting;
+    }
+
+    /** The ids of the calls a bridge has saved for anybody. */
+    private static TreeSet<String> savedCallsOf(Bridge bridge) throws ReflectiveOperationException {
+        Field field = Bridge.class.getDeclaredField("savedCalls");
+        field.setAccessible(true);
+        TreeSet<String> ids = new TreeSet<>();
+        for (Object id : ((Map<?, ?>) field.get(bridge)).keySet()) {
+            ids.add(String.valueOf(id));
+        }
+        return ids;
+    }
+
+    /** How many pictures there are in the cache, where a preview with {@code storeToFile} puts them. */
+    private int resultFiles() {
+        File[] pictures = activity.getCacheDir().listFiles((directory, name) -> name.startsWith(StillImageProcessor.RESULT_PREFIX));
+        return pictures != null ? pictures.length : 0;
+    }
+
+    private static String brief(String text) {
+        return text.length() > 160 ? text.substring(0, 160) + "\u2026 (" + text.length() + " characters)" : text;
+    }
+
+    /** A start that would change everything a start can change of its host, of a page that sets the alpha of its preview and gets its pictures as files. */
+    private static JSObject startOptionsOfAPage() {
+        JSObject options = startOptions();
+        options.put("enableOpacity", true);
+        options.put("storeToFile", true);
+        return options;
+    }
+
+    private CameraXPreviewSession aReadyPreview(String label, JSObject options) {
+        Call start = call("start", options);
+        send(start);
+        assertEquals(label, "resolved", start.await());
+        CameraXPreviewSession running = session();
+        assertNotNull(label, running);
+        return running;
+    }
+
+    /**
+     * The permission callback without a call, with the permission in both states and with and
+     * without a preview: it throws nothing, and the session, the view, the calls the plugin waits
+     * with and the calls the bridge has saved are what they were.
+     */
+    private void aPermissionAnswerWithoutACall(boolean throughCapacitor) throws Exception {
+        for (boolean running : new boolean[] { false, true }) {
+            final CameraXPreviewSession preview = running ? aReadyPreview("a preview", startOptionsOfAPage()) : null;
+            for (PermissionState state : new PermissionState[] { PermissionState.GRANTED, PermissionState.DENIED }) {
+                String label = (running ? "with a preview" : "without a preview") + ", the permission " + state;
+                plugin.cameraPermission = state;
+                String before = stateOf(preview, bridge);
+                String thrown = throughCapacitor ? whatCapacitorPrintsOfTheCallbackWithoutACall() : whatTheCallbackThrowsWithoutACall();
+                onMain(() -> null);
+                plugin.cameraPermission = null;
+                assertEquals(label + ": the callback threw", "nothing", thrown);
+                assertEquals(label + ": nothing changed", before, stateOf(preview, bridge));
+            }
+            if (running) {
+                assertTrue("the preview shows what it showed", onMain(() -> preview.isPreviewReady()));
+                assertEquals("resolved", sent("stop").await());
+                assertEnded("its own stop", preview);
+            } else {
+                assertNothingStarted("without a preview");
+            }
+        }
+    }
+
+    /** @return "nothing", or what {@code handleCameraPermissionResult(null)} threw */
+    private String whatTheCallbackThrowsWithoutACall() throws Exception {
+        final Method callback = CameraPreview.class.getDeclaredMethod("handleCameraPermissionResult", PluginCall.class);
+        callback.setAccessible(true);
+        final AtomicReference<Throwable> thrown = new AtomicReference<>();
+        instrumentation.runOnMainSync(() -> {
+            try {
+                callback.invoke(plugin, (Object) null);
+            } catch (InvocationTargetException exception) {
+                thrown.set(exception.getCause());
+            } catch (Throwable problem) {
+                thrown.set(problem);
+            }
+        });
+        return thrown.get() == null ? "nothing" : String.valueOf(thrown.get());
+    }
+
+    /**
+     * Has Capacitor pass an answer on for which it has no call saved, as it does for the launcher
+     * of a permission request, and reads what it printed meanwhile: it prints the stack trace of
+     * whatever the callback throws, and throws nothing itself.
+     *
+     * @return "nothing", or what was printed of a callback that threw
+     */
+    private String whatCapacitorPrintsOfTheCallbackWithoutACall() throws Exception {
+        final Method trigger = Plugin.class.getDeclaredMethod("triggerPermissionCallback", Method.class, Map.class);
+        trigger.setAccessible(true);
+        final Method callback = CameraPreview.class.getDeclaredMethod("handleCameraPermissionResult", PluginCall.class);
+        final Method savedFor = Bridge.class.getDeclaredMethod("getPermissionCall", String.class);
+        savedFor.setAccessible(true);
+        // The answer itself is the grant in both cases: Capacitor notes a denial in the preferences
+        // of the app, and the callback reads the state of the permission, not this.
+        final Map<String, Boolean> answer = new HashMap<>();
+        answer.put(Manifest.permission.CAMERA, true);
+        final ByteArrayOutputStream printed = new ByteArrayOutputStream();
+        final AtomicReference<Throwable> thrown = new AtomicReference<>();
+        final AtomicReference<Object> saved = new AtomicReference<>();
+        instrumentation.runOnMainSync(() -> {
+            PrintStream err = System.err;
+            System.setErr(new PrintStream(printed, true));
+            try {
+                saved.set(savedFor.invoke(bridge, "CameraPreview"));
+                trigger.invoke(plugin, callback, answer);
+            } catch (Throwable problem) {
+                thrown.set(problem);
+            } finally {
+                System.setErr(err);
+            }
+        });
+        assertNull("Capacitor has no call saved for a camera permission answer", saved.get());
+        assertNull("Capacitor's own step threw nothing", thrown.get());
+        String text = printed.toString();
+        return text.contains("InvocationTargetException") || text.contains("handleCameraPermissionResult") ? brief(text.trim()) : "nothing";
     }
 
     // ------------------------------------------------------------------ helpers

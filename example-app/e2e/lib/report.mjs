@@ -2,7 +2,10 @@
 //
 // Status vocabulary: passed · failed · blocked (the environment prevented the check) · not run ·
 // unsupported (the platform does not offer the feature) · changed (the check failed in a way an
-// expected-change manifest names; only a run that is given such a manifest produces it).
+// expected-change manifest names; only a run that is given such a manifest produces it) ·
+// precondition not met — late admission (a scenario of recording-permission-overlap ran in the order
+// it was not written for, with everything that order requires: counted by itself, never as passed;
+// see lib/permission-overlap.mjs).
 //
 // Check types:
 //   baseline      behaviour of the current implementation that a replacement must reproduce, or
@@ -13,6 +16,8 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { LATE_ADMISSION } from './permission-overlap.mjs';
+
 export function createReport({ kind, title }) {
   const checks = [];
   const notes = [];
@@ -21,7 +26,7 @@ export function createReport({ kind, title }) {
 
   const add = (entry) => {
     checks.push(entry);
-    const mark = { passed: 'ok  ', failed: 'FAIL', blocked: 'blkd', 'not run': 'skip', unsupported: 'n/a ', changed: 'chg ' }[entry.status];
+    const mark = { passed: 'ok  ', failed: 'FAIL', blocked: 'blkd', 'not run': 'skip', unsupported: 'n/a ', changed: 'chg ', [LATE_ADMISSION]: 'late' }[entry.status];
     console.log(`  ${mark} ${entry.id} — ${entry.title}${entry.status === 'failed' ? `\n         actual: ${JSON.stringify(entry.actual)}` : ''}`);
   };
 
@@ -32,8 +37,9 @@ export function createReport({ kind, title }) {
       add({ id, title, type, status: pass ? 'passed' : 'failed', expected, actual, ref });
       return pass;
     },
-    skip({ id, title, status = 'not run', reason, type = 'baseline' }) {
-      add({ id, title, type, status, reason });
+    /** Records an entry that is neither passed nor failed. `actual`: what was observed, where something was. */
+    skip({ id, title, status = 'not run', reason, type = 'baseline', actual }) {
+      add({ id, title, type, status, reason, ...(actual === undefined ? {} : { actual }) });
     },
     note(text) {
       notes.push(text);

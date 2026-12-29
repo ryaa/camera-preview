@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Added to the manifest of the instrumented tests only when the test APK is built with
+  -PcameraPreviewMicrophoneDialogTests, for CameraPreviewMicrophoneDialogTest: the system shows its
+  microphone dialog only to an app that declares the permission. The ordinary test APK does not
+  declare it, and its recording tests rely on an app that holds no microphone permission.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+</manifest>
