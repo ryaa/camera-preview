@@ -24,6 +24,16 @@
             android:exported="false"
             android:screenOrientation="portrait"
             android:theme="@android:style/Theme.NoTitleBar" />
+        <!--
+          The plugin on Capacitor's own bridge, with a WebView that has nothing to load. Held in
+          portrait for the same reason.
+        -->
+        <activity
+            android:name="com.ahm.capacitor.camera.preview.PluginHostActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|density|uiMode"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:theme="@style/AppTheme.NoActionBar" />
     </application>
 
 </manifest>

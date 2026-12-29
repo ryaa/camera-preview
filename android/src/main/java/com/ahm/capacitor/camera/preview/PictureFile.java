@@ -11,7 +11,8 @@ import java.io.IOException;
  * until exactly one of two things happens:
  *
  * <ul>
- *   <li>the result is delivered and the file becomes the caller's ({@link #handOver()}), or
+ *   <li>the result is delivered and the file becomes the caller's ({@link #handOver()}) - or the
+ *       file turns out to have been changed by somebody else, and is nobody's here any more - or
  *   <li>the file is removed ({@link #cancel()}, {@link #stopIfCancelled()}, {@link #endWork()},
  *       {@link #remove()}).
  * </ul>
@@ -38,9 +39,21 @@ final class PictureFile {
     static final String CANCELLED = "the capture was aborted";
     static final String NO_FREE_NAME = "no free picture file name was found";
 
+    private final VideoFileStore.FileIdentity identity;
     private File file;
     private boolean cancelled;
     private boolean working;
+    /** What {@link #complete()} noted: how long the finished file is, and which one; null when that cannot be told. */
+    private long finishedLength;
+    private Object finishedFile;
+
+    PictureFile() {
+        this(VideoFileStore.INODE);
+    }
+
+    PictureFile(VideoFileStore.FileIdentity identity) {
+        this.identity = identity;
+    }
 
     /** The working thread starts: from now until {@link #endWork()} it may write to the file. */
     synchronized void beginWork() {
@@ -109,9 +122,35 @@ final class PictureFile {
         }
     }
 
-    /** The result was delivered: the file is the caller's now and is not touched again. */
-    synchronized void handOver() {
+    /**
+     * The working thread has written everything the picture consists of, its metadata included:
+     * notes what the file is now, for {@link #handOver()}.
+     */
+    synchronized void complete() {
+        if (file != null) {
+            finishedLength = file.length();
+            finishedFile = identity.of(file);
+        }
+    }
+
+    /**
+     * The result is being delivered: the file is the caller's now and is not touched again. It has
+     * lain in a directory that the system and the app may clean up, so it is compared with what
+     * {@link #complete()} noted. Whatever differs from that is not deleted: a file of the same name
+     * may be somebody else's, and a file system can give it the number of the one that is gone.
+     *
+     * @return whether the file is there as it was finished; false when it is missing, empty, of
+     *         another length or another file, or when no finished file was owned
+     */
+    synchronized boolean handOver() {
+        File delivered = file;
         file = null;
+        return (
+            delivered != null &&
+            finishedLength > 0L &&
+            delivered.length() == finishedLength &&
+            (finishedFile == null || finishedFile.equals(identity.of(delivered)))
+        );
     }
 
     /** The working thread is done with a file that was never meant to stay (a temporary one). */

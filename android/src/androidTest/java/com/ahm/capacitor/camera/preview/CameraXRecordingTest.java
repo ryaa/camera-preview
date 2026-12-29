@@ -106,12 +106,15 @@ public class CameraXRecordingTest {
 
         @Override
         public void resolveStop(String callbackId, String videoFilePath) {
-            settle(callbackId, "resolved " + videoFilePath);
+            // First what the test does at this moment, then the entry the test's thread waits for.
+            // That thread goes on as soon as it sees the entry, and must not read what the hook
+            // stores before the hook has run.
             Runnable then = atStopResolved;
             if (then != null) {
                 atStopResolved = null;
                 then.run();
             }
+            settle(callbackId, "resolved " + videoFilePath);
         }
 
         @Override
@@ -433,7 +436,11 @@ public class CameraXRecordingTest {
 
     /** Stops the recording and returns the path it resolved with. */
     private String stopAndAwaitFile() {
-        String outcome = await(stopRecording(), SETTLE_MS);
+        return awaitFileOf(stopRecording());
+    }
+
+    private String awaitFileOf(String stop) {
+        String outcome = await(stop, SETTLE_MS);
         assertTrue("the stop resolves with a file: " + outcome + "\n" + story(), outcome.startsWith("resolved /"));
         return outcome.substring("resolved ".length());
     }
@@ -1249,14 +1256,17 @@ public class CameraXRecordingTest {
         holdTheNextPicture(reached, release);
         rig.capture(StillCaptureOptions.of(null, null, null));
         assertTrue("the capture is under way", reached.await(10, TimeUnit.SECONDS));
-        String path = stopAndAwaitFile();
+        String stop = stopRecording();
+        awaitState(State.IDLE, SETTLE_MS);
         Snapshot waiting = rig.snapshot();
         assertEquals("the recording's generation stays bound for the picture\n" + story(), recording.generation, waiting.generation);
         assertEquals("and is nobody's recording any more", 0L, waiting.recordingClaim);
         assertTrue(rig.indexOfStep("idle use cases deferred", 0) >= 0);
+        assertUnsettled(stop);
         release.countDown();
         Report picture = rig.next(15_000L);
         assertEquals(story(), "picture", picture.type);
+        String path = awaitFileOf(stop);
         Snapshot idle = awaitIdleAfter(recording);
         assertEquals(GenerationEvidence.Reason.RECORDING_END, idle.reason);
         assertEquals("one idle generation, bound once", recording.generation + 1, idle.generation);
@@ -1675,11 +1685,14 @@ public class CameraXRecordingTest {
             change(what, before);
             awaitStale(true);
             SystemClock.sleep(500L);
-            String path = stopAndAwaitFile();
+            String stop = stopRecording();
+            awaitState(State.IDLE, SETTLE_MS);
             assertEquals("the generation stays bound for the picture", recording.generation, rig.snapshot().generation);
+            assertUnsettled(stop);
             rig.torchHandling = Handling.SUCCEED;
             theFlashAnswers();
             assertRefusedBeforeTheShutter(what + ", changed and ended", shutter + 2);
+            String path = awaitFileOf(stop);
             Snapshot idle = awaitIdleAfter(recording);
             assertEquals("one idle generation, bound once", recording.generation + 1, idle.generation);
             assertFalse(idle.geometryStale);
@@ -1999,6 +2012,786 @@ public class CameraXRecordingTest {
         assertEquals("the second recording's file is there", 1, videoNames().length);
         assertPlayable(stopAndAwaitFile(), second, 700L, 8_000L);
         assertFalse("and the first name is free now", VideoFileStore.isHeld(first));
+        assertEveryCallSettledOnce();
+    }
+
+    // ------------------------------------------------------------------ a preview that leaves
+
+    /** How a preview goes. */
+    private enum Departure {
+        PAUSE,
+        PREVIEW_STOP,
+        DESTROY
+    }
+
+    /** As the plugin does it, in one turn of the main thread: the recording is told first, then the camera goes. */
+    private void depart(Departure how) {
+        rig.onMain(() -> {
+            CameraXPreviewSession leaving = rig.session;
+            switch (how) {
+                case PAUSE:
+                    controller.onHostPause(leaving);
+                    leaving.onHostPause();
+                    break;
+                case PREVIEW_STOP:
+                    rig.session = null;
+                    controller.onPreviewStopping(leaving);
+                    leaving.close(false);
+                    break;
+                default:
+                    rig.session = null;
+                    controller.onDestroy();
+                    leaving.close(true);
+                    break;
+            }
+        });
+    }
+
+    /** The resume, the next start, or the next activity: a ready preview after {@link #depart}. */
+    private Snapshot comeBack(Departure how, Snapshot before) {
+        if (how == Departure.PAUSE) {
+            rig.onMain(() -> {
+                controller.onHostResume();
+                rig.session.onHostResume();
+            });
+            return rig.awaitReadyAfter(before.generation);
+        }
+        if (how == Departure.DESTROY) {
+            controller = new RecordingController(host, new VideoFileStore(videos));
+            events = new Events(controller);
+            rig.recordingListener = events;
+        }
+        rig.startAndAwaitReady(config(false));
+        return rig.snapshot();
+    }
+
+    /**
+     * Until the recorder has something to finish, and 600 ms more. How long an encoder takes to its
+     * first frame depends on the machine; the file has its first bytes when that frame is there.
+     */
+    private void recordForAWhile() {
+        rig.waitUntil("the recorder has written its first frame", 8_000L, () -> {
+            File[] files = videos.listFiles();
+            boolean all = files != null && files.length > 0;
+            for (File file : files != null ? files : new File[0]) {
+                all &= file.length() > 0L;
+            }
+            return all;
+        });
+        SystemClock.sleep(600L);
+    }
+
+    private void recordsAndIsPlayable() throws Exception {
+        Snapshot recording = startAndAwaitRecording(false, 0L);
+        recordForAWhile();
+        assertPlayable(stopAndAwaitFile(), recording, 500L, 8_000L);
+        awaitIdleAfter(recording);
+    }
+
+    /**
+     * The recording use cases are bound and have not shown a frame when the preview goes. The
+     * recording is given up, and the camera is not bound once more for a preview that is on its
+     * way out: the resume, or the next start, binds the idle use cases, once. Seam: the first
+     * frame of the recording use cases is held, and reported when the preview has gone.
+     */
+    @Test
+    public void r27_aPreviewThatLeavesWhileARecordingIsPreparedBindsNothingOnItsWayOut() throws Exception {
+        rig.startAndAwaitReady(config(false));
+        for (Departure how : Departure.values()) {
+            int held = rig.heldStreaming.size();
+            int recorders = rig.recorderStarts.get();
+            rig.holdStreaming.set(1);
+            String start = startRecording(true, 0L);
+            rig.waitUntil("the recording use cases are bound, their first frame is held", SETTLE_MS, () -> rig.heldStreaming.size() > held);
+            assertEquals(how + "\n" + story(), State.PREPARING, state());
+            Snapshot preparing = rig.snapshot();
+            assertNotEquals(how + ": the recording's generation", 0L, preparing.recordingGeneration);
+            int binds = rig.bindAttempts.size();
+            int filesBefore = videoNames().length;
+
+            depart(how);
+            assertEquals(how + ": nothing is bound on the way out\n" + story(), binds, rig.bindAttempts.size());
+            assertEquals(
+                how.toString(),
+                "rejected " +
+                    (how == Departure.PAUSE
+                        ? RecordingController.ERROR_PAUSED_BEFORE_STARTED
+                        : RecordingController.ERROR_STOPPED_BEFORE_STARTED),
+                await(start, 1_000L)
+            );
+            // The frame that was held is reported now, to a generation that is gone.
+            rig.onMain(() -> rig.heldStreaming.get(held).run());
+            SystemClock.sleep(600L);
+            assertEquals(how + ": no recorder is started late", recorders, rig.recorderStarts.get());
+            assertEquals(how + ": and nothing is bound late", binds, rig.bindAttempts.size());
+            assertEquals(how.toString(), filesBefore, videoNames().length);
+            assertEquals(State.IDLE, state());
+
+            Snapshot back = comeBack(how, preparing);
+            assertEquals(how + ": bound once\n" + story(), binds + 1, rig.bindAttempts.size());
+            assertEquals(BindLadder.Configuration.I0, back.configuration);
+            assertEquals(0L, back.recordingGeneration);
+            if (how == Departure.PAUSE) {
+                assertEquals(GenerationEvidence.Reason.RESUME, back.reason);
+            }
+            recordsAndIsPlayable();
+        }
+        assertEveryCallSettledOnce();
+    }
+
+    /**
+     * The same three ways out of a recording that runs, with its light. The recorder is asked to
+     * stop before its camera goes, the lamp is put out, nothing is bound on the way out, and the
+     * recorder's Finalize, which comes later, binds nothing either. Seams: the flash unit and its
+     * answers, and the moment the Finalize is reported.
+     */
+    @Test
+    public void r28_aPreviewThatLeavesARunningRecordingPutsItsLightOutAndIsBoundOnceWhenItIsBack() throws Exception {
+        rig.flashUnitOverride = true;
+        rig.torchHandling = Handling.SUCCEED;
+        rig.startAndAwaitReady(config(false));
+        for (Departure how : Departure.values()) {
+            Snapshot recording = startAndAwaitRecording(true, 0L);
+            rig.waitUntil("the light is asked for", 2_000L, () -> rig.session.snapshot().recordingLight);
+            recordForAWhile();
+            int binds = rig.bindAttempts.size();
+            final Events former = events;
+            int reported = former.finalized.size();
+            former.withholdFinalize = true;
+
+            depart(how);
+            assertFalse(how + ": the lamp is out\n" + rig.torchRequests, rig.lastTorchRequest().on);
+            int torchRequests = rig.torchRequests.size();
+            rig.waitUntil("the recorder has finalised", 8_000L, () -> former.finalized.size() > reported);
+            assertEquals(how + ": nothing is bound on the way out\n" + story(), binds, rig.bindAttempts.size());
+
+            Snapshot back = comeBack(how, recording);
+            former.withholdFinalize = false;
+            rig.onMain(() -> former.deliverWithheld());
+            SystemClock.sleep(400L);
+            assertEquals(how + ": bound once, by whoever brought it back\n" + story(), binds + 1, rig.bindAttempts.size());
+            assertEquals(back.generation, rig.snapshot().generation);
+            assertEquals(how + ": the lamp is left alone", torchRequests, rig.torchRequests.size());
+            if (how != Departure.DESTROY) {
+                assertPlayable(stopAndAwaitFile(), recording, 600L, 8_000L);
+            }
+            recordsAndIsPlayable();
+        }
+        assertEveryCallSettledOnce();
+    }
+
+    // ------------------------------------------------------------------ a picture in flight when the recording ends
+
+    /** How a picture ends that was in flight, or waited, when the recording ended. */
+    private enum StillEnd {
+        DELIVERED,
+        PROCESSING_FAILS,
+        CAMERA_REPORTS_AN_ERROR,
+        /** The picture waits for a flash mode change, and the request for it throws once that is answered. */
+        SHUTTER_THROWS
+    }
+
+    /** Steps of the storage that fail when the test says so. */
+    private static final class FailingIo extends StillImageProcessor.Io {
+
+        volatile boolean fail;
+
+        @Override
+        void writeJpeg(Bitmap bitmap, int quality, File target) throws IOException {
+            if (fail) {
+                throw new IOException("test: no space left on device");
+            }
+            super.writeJpeg(bitmap, quality, target);
+        }
+    }
+
+    /** Asks for a picture that stays in flight. @return what ends it the way {@code how} says */
+    private Runnable aPictureInFlight(StillEnd how, FailingIo io) throws InterruptedException {
+        switch (how) {
+            case CAMERA_REPORTS_AN_ERROR:
+                final List<Runnable> answers = Collections.synchronizedList(new ArrayList<Runnable>());
+                rig.shutter = (executor, callback) ->
+                    answers.add(() ->
+                        executor.execute(() ->
+                            callback.onError(
+                                new androidx.camera.core.ImageCaptureException(
+                                    androidx.camera.core.ImageCapture.ERROR_CAPTURE_FAILED,
+                                    "test: the camera failed",
+                                    null
+                                )
+                            )
+                        )
+                    );
+                rig.capture(StillCaptureOptions.of(null, null, null));
+                assertEquals("the camera was asked", 1, answers.size());
+                return () -> {
+                    rig.shutter = null;
+                    answers.get(0).run();
+                };
+            case SHUTTER_THROWS:
+                aPictureThatWaitsForTheFlash("on".equals(rig.snapshot().flashMode) ? "off" : "torch");
+                rig.shutter = (executor, callback) -> {
+                    rig.shutter = null;
+                    throw new IllegalStateException("test: the shutter does not work");
+                };
+                return () -> {
+                    rig.torchHandling = Handling.SUCCEED;
+                    theFlashAnswers();
+                };
+            default:
+                CountDownLatch reached = new CountDownLatch(1);
+                CountDownLatch release = new CountDownLatch(1);
+                holdTheNextPicture(reached, release);
+                io.fail = how == StillEnd.PROCESSING_FAILS;
+                rig.capture(StillCaptureOptions.of(null, null, null));
+                assertTrue("the picture is in flight", reached.await(10, TimeUnit.SECONDS));
+                return release::countDown;
+        }
+    }
+
+    /** The recording is over and its use cases are still bound, for the picture: no other work is let on them. */
+    private void assertNothingIsServedOnWhatIsLeft(String label, Snapshot recording) {
+        Snapshot left = rig.snapshot();
+        assertEquals(label + ": the recording's generation stays bound for the picture\n" + story(), recording.generation, left.generation);
+        assertEquals(label + ": and is nobody's recording any more", 0L, left.recordingClaim);
+        Report sample = rig.sampleAndAwait(85);
+        assertEquals(label + ": a sample is not taken from what the recording left\n" + story(), "sampleError", sample.type);
+        assertEquals(CameraXPreviewSession.ERROR_PREVIEW_NOT_READY, sample.detail);
+        assertEquals(CameraXPreviewSession.ERROR_PREVIEW_NOT_READY, rig.callOnMain(() -> rig.session.notReadyToRecord()));
+    }
+
+    private void afterThePicture(StillEnd how, FailingIo io) {
+        io.fail = false;
+        rig.shutter = null;
+        rig.torchHandling = Handling.SUCCEED;
+        if (how == StillEnd.SHUTTER_THROWS) {
+            assertEquals("flash", rig.setFlashModeAndAwait("off").type);
+        }
+        assertEquals(how + "\n" + story(), "picture", rig.captureAndAwait(StillCaptureOptions.of(null, null, null)).type);
+        assertEquals(how + "\n" + story(), "sample", rig.sampleAndAwait(85).type);
+    }
+
+    /**
+     * A stop call that ends a recording while a picture is in flight. The idle use cases wait for
+     * the picture, and so does the answer: it is given when the idle preview is back, however the
+     * picture ended. Seams: the picture is held, its storage fails, the camera reports an error
+     * for it, or the request for it throws.
+     */
+    @Test
+    public void r29_aStopUnderAPictureInFlightIsAnsweredWhenTheIdlePreviewIsBackHoweverThePictureEnds() throws Exception {
+        rig.flashUnitOverride = true;
+        rig.torchHandling = Handling.SUCCEED;
+        FailingIo io = new FailingIo();
+        rig.io = io;
+        rig.startAndAwaitReady(config(false));
+        for (StillEnd how : StillEnd.values()) {
+            Snapshot recording = startAndAwaitRecording(false, 0L);
+            recordForAWhile();
+            Runnable end = aPictureInFlight(how, io);
+            final Snapshot[] atTheAnswer = new Snapshot[1];
+            host.atStopResolved = () -> atTheAnswer[0] = rig.session.snapshot();
+            String stop = stopRecording();
+            awaitState(State.IDLE, SETTLE_MS);
+            SystemClock.sleep(300L);
+            assertUnsettled(stop);
+            assertNothingIsServedOnWhatIsLeft(how.toString(), recording);
+            assertEquals("rejected " + RecordingController.ERROR_STOP_IN_PROGRESS, await(stopRecording(), SETTLE_MS));
+            assertEquals("rejected " + RecordingController.ERROR_ALREADY_RECORDING, await(startRecording(false, 0L), SETTLE_MS));
+            assertUnsettled(stop);
+
+            end.run();
+            String path = awaitFileOf(stop);
+            Report picture = rig.next(SessionRig.READY_TIMEOUT_MS);
+            assertEquals(how + "\n" + story(), how == StillEnd.DELIVERED ? "picture" : "pictureError", picture.type);
+            assertTrue(how + ": answered by the preview, not by the limit\n" + story(), lastAnswer().contains("the idle preview is back"));
+            assertTrue(how + ": the idle preview shows frames at the answer", atTheAnswer[0].ready);
+            assertEquals(how.toString(), 0L, atTheAnswer[0].recordingGeneration);
+            assertEquals(how + ": one idle generation, bound once", recording.generation + 1, atTheAnswer[0].generation);
+            assertEquals(GenerationEvidence.Reason.RECORDING_END, atTheAnswer[0].reason);
+            assertPlayable(path, recording, 500L, 15_000L);
+            afterThePicture(how, io);
+        }
+        assertEveryCallSettledOnce();
+    }
+
+    /**
+     * The same when the recording ends by itself. Nobody waits for it, so nothing but the picture
+     * can bring the idle use cases back; and until it has, neither a sample nor a recording is
+     * let onto what the recording left. Seams as in r29, and the moment the Finalize is reported.
+     */
+    @Test
+    public void r30_theIdlePreviewReturnsAfterAPictureThatOutlivedAnAutomaticEndHoweverThePictureEnds() throws Exception {
+        rig.flashUnitOverride = true;
+        rig.torchHandling = Handling.SUCCEED;
+        FailingIo io = new FailingIo();
+        rig.io = io;
+        rig.startAndAwaitReady(config(false));
+        for (StillEnd how : StillEnd.values()) {
+            // How long a recorder takes to its duration limit depends on the machine; a picture waits
+            // for its own limits. So the Finalize is reported when the picture is in flight.
+            Events current = events;
+            int reported = current.finalized.size();
+            current.withholdFinalize = true;
+            Snapshot recording = startAndAwaitRecording(false, 1_500L);
+            rig.waitUntil("the recorder has ended by itself", 20_000L, () -> current.finalized.size() > reported);
+            Runnable end = aPictureInFlight(how, io);
+            current.withholdFinalize = false;
+            rig.onMain(() -> current.deliverWithheld());
+            awaitState(State.IDLE, SETTLE_MS);
+            assertNothingIsServedOnWhatIsLeft(how.toString(), recording);
+            end.run();
+            Report picture = rig.next(SessionRig.READY_TIMEOUT_MS);
+            assertEquals(how + "\n" + story(), how == StillEnd.DELIVERED ? "picture" : "pictureError", picture.type);
+            Snapshot idle = awaitIdleAfter(recording);
+            assertEquals(how + ": one idle generation, bound once", recording.generation + 1, idle.generation);
+            assertPlayable(stopAndAwaitFile(), recording, 500L, 8_000L);
+            afterThePicture(how, io);
+        }
+        assertEveryCallSettledOnce();
+    }
+
+    /**
+     * The picture that the idle use cases wait for is stored, and its file is gone when it is
+     * delivered. The picture is rejected, and that ends the wait like any other end of a picture:
+     * the preview comes back and the stop call gets its video. Seam: the main thread is held
+     * between the posted delivery and its processing.
+     */
+    @Test
+    public void r38_aStoredPictureThatIsGoneAtItsDeliveryStillBringsTheIdlePreviewBack() throws Exception {
+        rig.startAndAwaitReady(new CameraXPreviewSession.Config(false, FULL, true, true, false, false, false, true));
+        List<String> filesBefore = rig.pluginFiles();
+        Snapshot recording = startAndAwaitRecording(false, 0L);
+        recordForAWhile();
+        CountDownLatch reached = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        holdTheNextPicture(reached, release);
+        final CountDownLatch posted = new CountDownLatch(1);
+        rig.deliveryPosted = posted;
+        rig.capture(StillCaptureOptions.of(null, null, null));
+        assertTrue("the picture is in flight", reached.await(10, TimeUnit.SECONDS));
+        String stop = stopRecording();
+        awaitState(State.IDLE, SETTLE_MS);
+        SystemClock.sleep(300L);
+        assertUnsettled(stop);
+
+        final List<String> removed = new ArrayList<>();
+        rig.onMain(() -> {
+            release.countDown();
+            try {
+                assertTrue(posted.await(10, TimeUnit.SECONDS));
+            } catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+            }
+            for (String name : rig.pluginFiles()) {
+                if (!filesBefore.contains(name) && new File(rig.pictures(), name).delete()) {
+                    removed.add(name);
+                }
+            }
+        });
+        rig.deliveryPosted = null;
+        assertEquals("the finished picture was there, and was removed", 1, removed.size());
+        Report picture = rig.next(SessionRig.READY_TIMEOUT_MS);
+        assertEquals(story(), "pictureError", picture.type);
+        assertEquals("failed to take picture: the picture file was removed or changed before it was delivered", picture.detail);
+        assertPlayable(awaitFileOf(stop), recording, 500L, 15_000L);
+        assertTrue(story(), lastAnswer().contains("the idle preview is back"));
+        assertEquals(recording.generation + 1, rig.snapshot().generation);
+        Report next = rig.captureAndAwait(StillCaptureOptions.of(null, null, null));
+        assertEquals("picture", next.type);
+        assertTrue(new File(next.detail).delete());
+        assertEveryCallSettledOnce();
+    }
+
+    /**
+     * A picture that waits for the flash is refused before it gets as far as the shutter, because
+     * the preview is not ready at that moment: the recording is over, and the camera has asked for
+     * another surface meanwhile. The recording left the idle use cases to this picture as well, so
+     * its refusal brings them back. Seams: the held answer of the torch, and the surface request
+     * that is made void and not served.
+     */
+    @Test
+    public void r39_aPictureThatIsRefusedAfterItsWaitBringsTheIdlePreviewBack() throws Exception {
+        rig.flashUnitOverride = true;
+        rig.torchHandling = Handling.SUCCEED;
+        rig.startAndAwaitReady(config(false));
+        Snapshot recording = startAndAwaitRecording(false, 0L);
+        recordForAWhile();
+        long shutter = rig.snapshot().shutterCalls;
+        aPictureThatWaitsForTheFlash("torch");
+        String stop = stopRecording();
+        awaitState(State.IDLE, SETTLE_MS);
+
+        rig.holdSurfaceRequests.set(1);
+        int requests = rig.surfaceRequests.size();
+        assertTrue(rig.callOnMain(() -> rig.surfaceRequests.get(requests - 1).invalidate()));
+        rig.waitUntil("the preview is not ready any more", 2_000L, () -> !rig.session.isPreviewReady());
+        assertEquals("the recording's generation is still bound", recording.generation, rig.snapshot().generation);
+        assertUnsettled(stop);
+
+        rig.torchHandling = Handling.SUCCEED;
+        theFlashAnswers();
+        Report refused = rig.next(SessionRig.READY_TIMEOUT_MS);
+        assertEquals(story(), "pictureError", refused.type);
+        assertEquals(CaptureCoordinator.ERROR_PREVIEW_NOT_READY, refused.detail);
+        assertPlayable(awaitFileOf(stop), recording, 500L, 15_000L);
+        assertTrue(story(), lastAnswer().contains("the idle preview is back"));
+        Snapshot idle = awaitIdleAfter(recording);
+        assertEquals("one idle generation, bound once", recording.generation + 1, idle.generation);
+        assertEquals("the camera was not asked for a picture", shutter, idle.shutterCalls);
+        assertEquals("picture", rig.captureAndAwait(StillCaptureOptions.of(null, null, null)).type);
+        assertEquals("sample", rig.sampleAndAwait(85).type);
+        assertEveryCallSettledOnce();
+    }
+
+    /** What the controller said last about a stop call that waited for the preview. */
+    private String lastAnswer() {
+        String last = "";
+        synchronized (host.lines) {
+            for (String line : host.lines) {
+                if (line.contains("the stop call is answered:")) {
+                    last = line;
+                }
+            }
+        }
+        return last;
+    }
+
+    private int answersThatWaited() {
+        int count = 0;
+        synchronized (host.lines) {
+            for (String line : host.lines) {
+                if (line.contains("is answered when the idle preview is back")) {
+                    count++;
+                }
+            }
+        }
+        return count;
+    }
+
+    /**
+     * A picture that does not end. The answer has one limit, from the end of the recording, and is
+     * given then; what comes later - the picture's failure, the idle preview - finds nothing of
+     * this recording left, and does not touch the next one. Seam: the camera's answer is held.
+     */
+    @Test
+    public void r31_aPictureThatDoesNotEndKeepsTheAnswerForItsLimitAndNoLonger() throws Exception {
+        FailingIo io = new FailingIo();
+        rig.io = io;
+        rig.startAndAwaitReady(config(false));
+        Snapshot recording = startAndAwaitRecording(false, 0L);
+        recordForAWhile();
+        Runnable end = aPictureInFlight(StillEnd.CAMERA_REPORTS_AN_ERROR, io);
+        String stop = stopRecording();
+        awaitState(State.IDLE, SETTLE_MS);
+        long over = SystemClock.uptimeMillis();
+        String path = awaitFileOf(stop);
+        long waited = SystemClock.uptimeMillis() - over;
+        assertTrue(
+            "the limit, once: " + waited + " ms",
+            waited > RecordingController.HANDOVER_TIMEOUT_MS - 400L && waited < RecordingController.HANDOVER_TIMEOUT_MS + 1_500L
+        );
+        assertTrue(lastAnswer(), lastAnswer().contains("was not back within"));
+        assertPlayable(path, recording, 500L, 8_000L);
+        assertNothingIsServedOnWhatIsLeft("after the limit", recording);
+
+        end.run();
+        assertEquals("pictureError", rig.next(SessionRig.READY_TIMEOUT_MS).type);
+        Snapshot idle = awaitIdleAfter(recording);
+        assertEquals(recording.generation + 1, idle.generation);
+        recordsAndIsPlayable();
+        assertEveryCallSettledOnce();
+    }
+
+    // ------------------------------------------------------------------ an idle preview that does not return, or returns another way
+
+    /**
+     * The idle use cases cannot be bound when the recording is over: both sets are refused, or the
+     * device cannot say which cameras it has. That is known before the stop call could begin to
+     * wait: it gets its file at once, and nothing is left behind to answer it again. A resume
+     * brings the preview back. Seams: the refused binds and the lens query.
+     */
+    @Test
+    public void r32_anIdlePreviewThatCannotBeBoundDoesNotKeepTheAnswer() throws Exception {
+        rig.startAndAwaitReady(config(false));
+        int hostReports = 0;
+        for (boolean lensQuery : new boolean[] { false, true }) {
+            String label = lensQuery ? "the lens query fails" : "neither set can be bound";
+            Snapshot recording = startAndAwaitRecording(false, 0L);
+            recordForAWhile();
+            int waits = answersThatWaited();
+            if (lensQuery) {
+                rig.lensQueryFailure = new IllegalStateException("test: the cameras cannot be asked");
+            } else {
+                rig.failI0 = true;
+                rig.failI1 = true;
+            }
+            String stop = stopRecording();
+            awaitState(State.IDLE, SETTLE_MS);
+            long over = SystemClock.uptimeMillis();
+            String path = awaitFileOf(stop);
+            long waited = SystemClock.uptimeMillis() - over;
+            assertTrue(label + ": at once, not after " + waited + " ms\n" + story(), waited < 1_000L);
+            assertEquals(label + ": no wait was begun\n" + story(), waits, answersThatWaited());
+            assertTrue(rig.callOnMain(() -> controller.isIdle()));
+            assertPlayable(path, recording, 500L, 8_000L);
+            Snapshot failed = rig.snapshot();
+            assertTrue(label, failed.failed);
+            assertEquals(label + ": the host was told once", ++hostReports, rig.hostReports("previewFailed"));
+            assertEquals(
+                label + ": nothing is left to collect, and there is no camera",
+                "rejected " + RecordingController.ERROR_NOT_RUNNING,
+                await(stopRecording(), SETTLE_MS)
+            );
+
+            rig.lensQueryFailure = null;
+            rig.failI0 = false;
+            rig.failI1 = false;
+            depart(Departure.PAUSE);
+            comeBack(Departure.PAUSE, failed);
+            recordsAndIsPlayable();
+        }
+        assertEveryCallSettledOnce();
+    }
+
+    /** The full idle set is refused and the reduced one is not: that preview is waited for like any other. Seams: the refusal, the held frame. */
+    @Test
+    public void r33_theAnswerWaitsForTheReducedIdleSetWhenTheFullOneIsRefused() throws Exception {
+        rig.startAndAwaitReady(config(false));
+        Snapshot recording = startAndAwaitRecording(false, 0L);
+        recordForAWhile();
+        rig.failI0 = true;
+        int held = rig.heldStreaming.size();
+        rig.holdStreaming.set(1);
+        String stop = stopRecording();
+        rig.waitUntil("the reduced set is bound, its first frame is held", SETTLE_MS, () -> rig.heldStreaming.size() > held);
+        SystemClock.sleep(500L);
+        assertUnsettled(stop);
+        assertFalse(rig.callOnMain(() -> controller.isIdle()));
+        rig.onMain(() -> rig.heldStreaming.get(held).run());
+        assertPlayable(awaitFileOf(stop), recording, 500L, 8_000L);
+        Snapshot idle = rig.snapshot();
+        assertEquals(BindLadder.Configuration.I1, idle.configuration);
+        assertTrue(idle.ready);
+        assertTrue(lastAnswer(), lastAnswer().contains("the idle preview is back"));
+        assertEquals("picture", rig.captureAndAwait(StillCaptureOptions.of(null, null, null)).type);
+        assertEquals("the reduced set samples the view", "sample", rig.sampleAndAwait(85).type);
+        assertEveryCallSettledOnce();
+    }
+
+    /**
+     * What ends the wait for the idle preview before it is back: a pause, a stop of the preview, a
+     * destroyed host, and the limit. The file is given once, at once; a second stop call meanwhile
+     * is turned away; and the frame that comes too late, or the timer that was not needed, answers
+     * nothing of the recording that follows. Seam: the first frame of the idle use cases is held.
+     */
+    @Test
+    public void r34_whateverEndsTheWaitForTheIdlePreviewGivesTheFileOnceAndNothingOfItReachesTheNextRecording() throws Exception {
+        rig.startAndAwaitReady(config(false));
+        for (Departure how : new Departure[] { Departure.PAUSE, Departure.PREVIEW_STOP, null, Departure.DESTROY }) {
+            String label = how == null ? "the limit" : how.toString();
+            Snapshot recording = startAndAwaitRecording(false, 0L);
+            recordForAWhile();
+            int held = rig.heldStreaming.size();
+            rig.holdStreaming.set(1);
+            String stop = stopRecording();
+            rig.waitUntil("the idle use cases are bound, their first frame is held", SETTLE_MS, () -> rig.heldStreaming.size() > held);
+            assertUnsettled(stop);
+            assertEquals("rejected " + RecordingController.ERROR_STOP_IN_PROGRESS, await(stopRecording(), SETTLE_MS));
+            Snapshot returning = rig.snapshot();
+            int binds = rig.bindAttempts.size();
+            if (how != null) {
+                depart(how);
+                assertTrue(label + ": the answer is there already\n" + story(), host.settled.containsKey(stop));
+                assertEquals(label + ": nothing is bound on the way out", binds, rig.bindAttempts.size());
+            }
+            assertPlayable(awaitFileOf(stop), recording, 500L, 8_000L);
+            rig.onMain(() -> rig.heldStreaming.get(held).run());
+            if (how == null) {
+                assertTrue(lastAnswer(), lastAnswer().contains("was not back within"));
+                rig.waitUntil("the late frame makes the preview ready", 2_000L, () -> rig.session.snapshot().ready);
+                assertEquals(returning.generation, rig.snapshot().generation);
+            } else {
+                comeBack(how, returning);
+            }
+            // The next recording is under way when a timer of the last one would fire.
+            Snapshot next = startAndAwaitRecording(false, 0L);
+            String nextStop = null;
+            if (how != null) {
+                SystemClock.sleep(RecordingController.HANDOVER_TIMEOUT_MS + 300L);
+                assertEquals(label, State.RECORDING, state());
+            } else {
+                recordForAWhile();
+            }
+            nextStop = stopRecording();
+            assertPlayable(awaitFileOf(nextStop), next, 500L, 15_000L);
+            awaitIdleAfter(next);
+        }
+        assertEveryCallSettledOnce();
+    }
+
+    /**
+     * A camera that is lost for good. The recording loses its camera, the host is paused and
+     * resumed before the recorder has finished, and the preview that the stop call then waits for
+     * fails as well - a second failure with no frame since the first. The answer does not wait for
+     * its limit. Seams: the camera's state, the moment of the Finalize, and the held frame.
+     */
+    @Test
+    public void r35_aPreviewThatFailsAgainWhileTheAnswerWaitsForItGivesTheAnswerAtOnce() throws Exception {
+        final androidx.lifecycle.MutableLiveData<androidx.camera.core.CameraState> first = rig.callOnMain(() ->
+            new androidx.lifecycle.MutableLiveData<androidx.camera.core.CameraState>()
+        );
+        rig.cameraStateOverride = first;
+        rig.startAndAwaitReady(config(false));
+        Snapshot recording = startAndAwaitRecording(false, 0L);
+        recordForAWhile();
+        events.withholdFinalize = true;
+        rig.onMain(() -> first.setValue(fatalCameraState()));
+        assertEquals("the recording lost its camera", State.FINALIZING, state());
+        assertEquals(1, rig.hostReports("previewFailed"));
+        String stop = stopRecording();
+        assertUnsettled(stop);
+
+        rig.cameraStateOverride = null;
+        int held = rig.heldStreaming.size();
+        rig.holdStreaming.set(1);
+        Snapshot failed = rig.snapshot();
+        depart(Departure.PAUSE);
+        rig.onMain(() -> {
+            controller.onHostResume();
+            rig.session.onHostResume();
+        });
+        rig.waitUntil("the resumed preview is bound, its first frame is held", SETTLE_MS, () -> rig.heldStreaming.size() > held);
+        assertTrue(rig.snapshot().generation > failed.generation);
+        rig.waitUntil("the recorder has finalised", 4_500L, () -> !events.withheld.isEmpty());
+        events.withholdFinalize = false;
+        rig.onMain(() -> events.deliverWithheld());
+        assertUnsettled(stop);
+
+        // The frame arrives from a camera that has failed: the resumed preview fails before it was ready.
+        final androidx.lifecycle.MutableLiveData<androidx.camera.core.CameraState> second = rig.callOnMain(() -> {
+            androidx.lifecycle.MutableLiveData<androidx.camera.core.CameraState> state = new androidx.lifecycle.MutableLiveData<>();
+            state.setValue(fatalCameraState());
+            return state;
+        });
+        rig.cameraStateOverride = second;
+        long before = SystemClock.uptimeMillis();
+        rig.onMain(() -> rig.heldStreaming.get(held).run());
+        assertTrue(rig.snapshot().failed);
+        await(stop, SETTLE_MS);
+        long waited = SystemClock.uptimeMillis() - before;
+        assertTrue("at once, not after " + waited + " ms\n" + story(), waited < 1_000L);
+        assertEquals("the host was told of the first failure only", 1, rig.hostReports("previewFailed"));
+
+        rig.cameraStateOverride = null;
+        Snapshot failedAgain = rig.snapshot();
+        depart(Departure.PAUSE);
+        comeBack(Departure.PAUSE, failedAgain);
+        recordsAndIsPlayable();
+        assertEveryCallSettledOnce();
+    }
+
+    private static androidx.camera.core.CameraState fatalCameraState() {
+        return androidx.camera.core.CameraState.create(
+            androidx.camera.core.CameraState.Type.CLOSING,
+            androidx.camera.core.CameraState.StateError.create(androidx.camera.core.CameraState.ERROR_CAMERA_FATAL_ERROR)
+        );
+    }
+
+    // ------------------------------------------------------------------ the two ends
+
+    /**
+     * A recording that ended by its limit keeps what it left, and hands it to a stop call at once -
+     * also while the idle use cases are still being bound, and also when there is no preview at
+     * all. Meanwhile the camera says that it is not ready, as during any rebind, and serves again
+     * when it is. Seam: the first frame of the idle use cases is held.
+     */
+    @Test
+    public void r36_afterAnAutomaticEndTheFileIsCollectedAtOnceWhileTheCameraIsNotReadyYet() throws Exception {
+        rig.startAndAwaitReady(config(false));
+        Snapshot recording = startAndAwaitRecording(false, 1_200L);
+        int held = rig.heldStreaming.size();
+        rig.holdStreaming.set(1);
+        rig.waitUntil("the idle use cases are bound, their first frame is held", SETTLE_MS, () -> rig.heldStreaming.size() > held);
+        assertEquals(State.IDLE, state());
+        assertFalse(rig.ready());
+
+        final boolean[] inTheCall = new boolean[1];
+        final String stop = "stop" + (++calls);
+        issued.add(stop);
+        rig.onMain(() -> {
+            controller.stop(stop, true);
+            inTheCall[0] = host.settled.containsKey(stop);
+        });
+        assertTrue("collected inside the call\n" + story(), inTheCall[0]);
+        assertPlayable(awaitFileOf(stop), recording, 500L, 4_000L);
+        assertEquals("collected once", "rejected " + RecordingController.ERROR_NOT_RECORDING, await(stopRecording(), SETTLE_MS));
+
+        String notReady = CameraXPreviewSession.ERROR_PREVIEW_NOT_READY;
+        assertEquals(notReady, rig.captureAndAwait(StillCaptureOptions.of(null, null, null)).detail);
+        assertEquals(notReady, rig.sampleAndAwait(85).detail);
+        assertEquals("rejected " + notReady, await(startRecording(false, 0L), SETTLE_MS));
+        assertNotNull("a flip is refused", rig.callOnMain(() -> rig.session.checkCanFlip()));
+
+        rig.onMain(() -> rig.heldStreaming.get(held).run());
+        awaitIdleAfter(recording);
+        assertEquals("picture", rig.captureAndAwait(StillCaptureOptions.of(null, null, null)).type);
+        assertEquals("sample", rig.sampleAndAwait(85).type);
+
+        // Without a preview: what the limit left is still handed out, once.
+        Snapshot last = startAndAwaitRecording(false, 1_200L);
+        awaitState(State.IDLE, SETTLE_MS);
+        depart(Departure.PREVIEW_STOP);
+        assertPlayable(stopAndAwaitFile(), last, 500L, 4_000L);
+        assertEquals("rejected " + RecordingController.ERROR_NOT_RUNNING, await(stopRecording(), SETTLE_MS));
+        assertEveryCallSettledOnce();
+    }
+
+    /**
+     * STOP-READY: the very next call after the answer of an explicit stop is served. Each of the
+     * four is made from inside the answer of a recording of its own.
+     */
+    @Test
+    public void r37_thePictureTheSampleTheSwitchAndTheRecordingThatFollowAStopAtOnceAreEachServed() throws Exception {
+        rig.startAndAwaitReady(config(false));
+        final String[] refused = new String[1];
+
+        Snapshot recording = startAndAwaitRecording(false, 0L);
+        recordForAWhile();
+        host.atStopResolved = () -> rig.session.takePicture(StillCaptureOptions.of(null, null, null));
+        assertPlayable(stopAndAwaitFile(), recording, 500L, 6_000L);
+        assertEquals("a picture\n" + story(), "picture", rig.next(SessionRig.READY_TIMEOUT_MS).type);
+
+        recording = startAndAwaitRecording(false, 0L);
+        recordForAWhile();
+        host.atStopResolved = () -> rig.session.takeSample(85);
+        assertPlayable(stopAndAwaitFile(), recording, 500L, 6_000L);
+        assertEquals("a sample\n" + story(), "sample", rig.nextSample(6_000L).type);
+
+        if (rig.lenses()[1] > 0) {
+            recording = startAndAwaitRecording(false, 0L);
+            recordForAWhile();
+            host.atStopResolved = () -> {
+                refused[0] = controller.isIdle() ? rig.session.checkCanFlip() : RecordingController.ERROR_FLIP_WHILE_RECORDING;
+                if (refused[0] == null) {
+                    rig.session.flip();
+                }
+            };
+            assertPlayable(stopAndAwaitFile(), recording, 500L, 6_000L);
+            assertNull("a switch of the camera\n" + story(), refused[0]);
+            assertEquals("flipped", rig.next(SessionRig.READY_TIMEOUT_MS).type);
+            assertTrue(rig.snapshot().front);
+        }
+
+        recording = startAndAwaitRecording(false, 0L);
+        recordForAWhile();
+        final String next = "start" + (++calls);
+        issued.add(next);
+        host.atStopResolved = () -> controller.start(next, false, 0L, rig.session);
+        assertPlayable(stopAndAwaitFile(), recording, 500L, 6_000L);
+        assertEquals("another recording\n" + story(), "resolved", await(next, SETTLE_MS));
+        Snapshot second = rig.snapshot();
+        recordForAWhile();
+        assertPlayable(stopAndAwaitFile(), second, 500L, 6_000L);
         assertEveryCallSettledOnce();
     }
 

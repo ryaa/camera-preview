@@ -23,6 +23,7 @@ import androidx.camera.core.CameraInfo;
 import androidx.camera.core.CameraState;
 import androidx.camera.core.FocusMeteringAction;
 import androidx.camera.core.FocusMeteringResult;
+import androidx.camera.core.ImageCapture;
 import androidx.camera.core.SurfaceRequest;
 import androidx.camera.view.PreviewView;
 import androidx.exifinterface.media.ExifInterface;
@@ -170,6 +171,11 @@ final class SessionRig implements AutoCloseable {
         androidx.camera.video.VideoRecordEvent.Finalize instead(androidx.camera.video.VideoRecordEvent.Finalize real);
     }
 
+    /** Stands in for the camera when it is asked for a picture: it may throw, answer later, or not at all. */
+    interface Shutter {
+        void release(Executor executor, ImageCapture.OnImageCapturedCallback callback);
+    }
+
     /** Chooses which of the still sizes a camera offers a bind may use. */
     interface SizesOnOffer {
         List<int[]> choose(List<int[]> offered);
@@ -216,6 +222,16 @@ final class SessionRig implements AutoCloseable {
                 boolean last = event instanceof androidx.camera.video.VideoRecordEvent.Finalize;
                 listener.accept(change != null && last ? change.instead((androidx.camera.video.VideoRecordEvent.Finalize) event) : event);
             });
+        }
+
+        @Override
+        void takePicture(ImageCapture capture, Executor executor, ImageCapture.OnImageCapturedCallback callback) {
+            Shutter own = shutter;
+            if (own != null) {
+                own.release(executor, callback);
+            } else {
+                super.takePicture(capture, executor, callback);
+            }
         }
 
         @Override
@@ -676,6 +692,8 @@ final class SessionRig implements AutoCloseable {
     volatile CameraXPreviewSession.RecordingListener recordingListener;
     volatile Integer rotationOverride;
     volatile StillImageProcessor.Io io;
+    /** Gets the next requests for a picture instead of the camera; null leaves them to it. */
+    volatile Shutter shutter;
     /**
      * Run on the still thread right after the camera's image was copied out and closed, before the
      * picture is processed and before anything is learned from it.

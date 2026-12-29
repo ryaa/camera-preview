@@ -987,6 +987,201 @@ public class CameraXStillCaptureTest {
         }
     }
 
+    /** What somebody else does to a finished picture that waits for its delivery. */
+    private enum Damage {
+        NONE,
+        REMOVED,
+        EMPTIED,
+        CUT_SHORT,
+        REPLACED_BY_ANOTHER_FILE_OF_THE_SAME_LENGTH
+    }
+
+    private static final String ERROR_FILE_CHANGED =
+        "failed to take picture: the picture file was removed or changed before it was delivered";
+
+    private static void write(File file, byte[] bytes) throws IOException {
+        FileOutputStream out = new FileOutputStream(file);
+        try {
+            out.write(bytes);
+        } finally {
+            out.close();
+        }
+    }
+
+    /** @return what the file holds afterwards, or null when there is none */
+    private static byte[] damage(File picture, Damage how) throws IOException {
+        byte[] whole = SessionRig.readFile(picture);
+        switch (how) {
+            case REMOVED:
+                assertTrue(picture.delete());
+                return null;
+            case EMPTIED:
+                write(picture, new byte[0]);
+                return new byte[0];
+            case CUT_SHORT:
+                write(picture, Arrays.copyOf(whole, whole.length / 2));
+                return Arrays.copyOf(whole, whole.length / 2);
+            case REPLACED_BY_ANOTHER_FILE_OF_THE_SAME_LENGTH:
+                // Both files exist at once, so they cannot have the same number.
+                byte[] others = new byte[whole.length];
+                Arrays.fill(others, (byte) 7);
+                File other = new File(picture.getParentFile(), "somebody-elses.bin");
+                write(other, others);
+                assertTrue(other.renameTo(picture));
+                return others;
+            default:
+                return whole;
+        }
+    }
+
+    /**
+     * Takes a picture and does something to its file at the one moment nobody looks after it: the
+     * still thread has finished it and posted the delivery, and the main thread has not got there.
+     *
+     * @return the file
+     */
+    private File captureAndMeetTheFileBeforeItsDelivery(GateIo io, final Damage how, final byte[][] left) throws Exception {
+        List<String> before = rig.pluginFiles();
+        final CountDownLatch posted = new CountDownLatch(1);
+        rig.deliveryPosted = posted;
+        final boolean[] postedInTime = { false };
+        final Exception[] failure = new Exception[1];
+        final File[] picture = new File[1];
+        rig.capture(StillCaptureOptions.of(null, null, null));
+        assertTrue(how + ": the picture is on disk", io.reached.await(10, TimeUnit.SECONDS));
+        picture[0] = new File(
+            rig.pictures(),
+            StillImageProcessor.RESULT_PREFIX + io.idsHandedOut.get(io.idsHandedOut.size() - 1) + StillImageProcessor.SUFFIX
+        );
+        assertFalse(before.contains(picture[0].getName()));
+        rig.onMain(() -> {
+            // The main thread is held here; the delivery is posted behind this very block.
+            io.release.countDown();
+            try {
+                postedInTime[0] = posted.await(10, TimeUnit.SECONDS);
+                left[0] = damage(picture[0], how);
+            } catch (Exception exception) {
+                failure[0] = exception;
+            }
+        });
+        rig.deliveryPosted = null;
+        assertNull(failure[0]);
+        assertTrue(how + ": the delivery was posted before the file was touched", postedInTime[0]);
+        return picture[0];
+    }
+
+    /**
+     * A stored picture is looked at once more when it is delivered: a path is not handed out for a
+     * file that is gone, empty, shorter than it was finished, or another one. The call is told
+     * once, what has the name now is left alone, and the next picture is taken as if nothing had
+     * happened.
+     */
+    @Test
+    public void own08_aStoredPictureThatWasRemovedOrChangedBeforeItsDeliveryIsRejectedOnceAndLeftAsItIs() throws Exception {
+        for (boolean exifPreserving : new boolean[] { true, false }) {
+            for (Damage how : Damage.values()) {
+                if (how == Damage.NONE) {
+                    continue;
+                }
+                String label = how + " exifPreserving=" + exifPreserving;
+                GateIo io = new GateIo();
+                io.holdAfterPictureIsOnDisk = true;
+                rig.io = io;
+                rig.startAndAwaitReady(SessionRig.config(false, FULL, true, exifPreserving));
+                int reportsBefore = rig.reports.size();
+
+                byte[][] left = new byte[1][];
+                File picture = captureAndMeetTheFileBeforeItsDelivery(io, how, left);
+                Report rejection = rig.next(5_000L);
+                assertEquals(label + "\n" + rig.timeline(), "pictureError", rejection.type);
+                assertEquals(label, ERROR_FILE_CHANGED, rejection.detail);
+                rig.expectNothing(600L);
+                assertEquals(label + ": told once", reportsBefore + 1, rig.reports.size());
+
+                io.holdAfterPictureIsOnDisk = false;
+                Report next = rig.captureAndAwait(StillCaptureOptions.of(null, null, null));
+                assertEquals(label + ": the next picture\n" + rig.timeline(), "picture", next.type);
+                assertTrue(label, SessionRig.read(next.detail, true).encodedWidth > 0);
+                rig.stop();
+                SystemClock.sleep(300L);
+                if (left[0] == null) {
+                    assertFalse(label + ": it is not made again", picture.exists());
+                } else {
+                    assertTrue(label + ": what has the name now is left alone", Arrays.equals(left[0], SessionRig.readFile(picture)));
+                    assertTrue(picture.delete());
+                }
+                assertTrue(new File(next.detail).delete());
+                rig.io = null;
+            }
+        }
+    }
+
+    /** The same moment with nothing done to the file: the picture is delivered whole, and stays after the session. */
+    @Test
+    public void own09_aStoredPictureThatIsIntactAtItsDeliveryIsTheCallersFromThenOn() throws Exception {
+        for (boolean exifPreserving : new boolean[] { true, false }) {
+            String label = "exifPreserving=" + exifPreserving;
+            GateIo io = new GateIo();
+            io.holdAfterPictureIsOnDisk = true;
+            rig.io = io;
+            rig.startAndAwaitReady(SessionRig.config(false, FULL, true, exifPreserving));
+            byte[][] left = new byte[1][];
+            File picture = captureAndMeetTheFileBeforeItsDelivery(io, Damage.NONE, left);
+            Report report = rig.next(5_000L);
+            assertEquals(label + "\n" + rig.timeline(), "picture", report.type);
+            assertEquals(label, picture.getAbsolutePath(), report.detail);
+            rig.expectNothing(400L);
+            rig.stop();
+            SystemClock.sleep(300L);
+            assertTrue(label + ": unchanged after the stop", Arrays.equals(left[0], SessionRig.readFile(picture)));
+            assertTrue(picture.delete());
+            rig.io = null;
+        }
+    }
+
+    /** A base64 result has no file: what happens to the directory while it waits for its delivery is nothing to it. */
+    @Test
+    public void own10_aBase64ResultDoesNotDependOnAnyFileAtItsDelivery() throws Exception {
+        for (boolean exifPreserving : new boolean[] { true, false }) {
+            String label = "exifPreserving=" + exifPreserving;
+            List<String> filesBefore = rig.pluginFiles();
+            rig.startAndAwaitReady(SessionRig.config(false, FULL, false, exifPreserving));
+            final CountDownLatch posted = new CountDownLatch(1);
+            rig.deliveryPosted = posted;
+            final CountDownLatch reached = new CountDownLatch(1);
+            final CountDownLatch release = new CountDownLatch(1);
+            rig.atSourceJpeg = () -> {
+                rig.atSourceJpeg = null;
+                reached.countDown();
+                try {
+                    release.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException exception) {
+                    Thread.currentThread().interrupt();
+                }
+            };
+            final boolean[] postedInTime = { false };
+            final List<String> files = new ArrayList<>();
+            rig.capture(StillCaptureOptions.of(null, null, null));
+            assertTrue(label, reached.await(10, TimeUnit.SECONDS));
+            rig.onMain(() -> {
+                release.countDown();
+                try {
+                    postedInTime[0] = posted.await(15, TimeUnit.SECONDS);
+                } catch (InterruptedException exception) {
+                    Thread.currentThread().interrupt();
+                }
+                files.addAll(rig.pluginFiles());
+            });
+            rig.deliveryPosted = null;
+            assertTrue(label, postedInTime[0]);
+            assertEquals(label + ": no file waits with it", filesBefore, files);
+            Report report = rig.next(5_000L);
+            assertEquals(label + "\n" + rig.timeline(), "picture", report.type);
+            assertTrue(label, SessionRig.read(report.detail, false).encodedWidth > 0);
+            rig.stop();
+        }
+    }
+
     @Test
     public void metaI02_aFailureToWriteThePictureRejectsAndLeavesNoPartialFile() throws Exception {
         for (boolean exifPreserving : new boolean[] { true, false }) {

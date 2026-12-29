@@ -90,7 +90,7 @@ import { compareMarks, compareWithControls, findMarks, marksInPart, mirrored, or
 import { coarse, middlePart, unlikeness } from './lib/likeness.mjs';
 import { describeMicrophone, manageMicrophone } from './lib/microphone.mjs';
 import { boundingBox, colorVariety, cropImage, decodePng, encodePng, isColor, isNotColor } from './lib/png.mjs';
-import { describeEnd, fileNameOf, isBinderThread, isEncoderThread, judgeReleases, judgeResourceGrowth, judgeSettlements, recorderReleases, recordingStory } from './lib/recording.mjs';
+import { CYCLES, END_OF_LIST, collectRecordingCycles, describeEnd, describeGrowth, fileNameOf, judgeSettlements, linesAfterMark, rawGrowth, readProcess, recorderLedger, recordingStory, reportRecordingCycles } from './lib/recording.mjs';
 import { createReport } from './lib/report.mjs';
 import { rememberRotation, restoreRotationVerified } from './lib/rotation.mjs';
 import { expectedForOversizeRequest, parseSizes } from './lib/still-streams.mjs';
@@ -587,12 +587,11 @@ function logMark() {
  * error: "nothing was logged since" must never be read from a log that has lost its beginning.
  */
 function logSince(mark, pattern = /./) {
-  const log = backendLog();
-  const at = log.findLastIndex((line) => line.includes(mark));
-  if (at < 0) {
+  const after = linesAfterMark(backendLog(), mark);
+  if (after === null) {
     throw new Error(`the log mark ${mark} is gone from the device log; what was logged after it cannot be told`);
   }
-  return log.slice(at + 1).filter((line) => pattern.test(line));
+  return after.filter((line) => pattern.test(line));
 }
 
 /** Waits for a line after the mark; null when the backend has not logged one within the time. */
@@ -4028,123 +4027,103 @@ defineCase('recording-square', 'A square rectangle, whose idle streams may have 
   await t.stop();
 });
 
-/** What the app's process holds: counted before and after a row of recordings. */
+/** The process of the app, or null. */
+const processOf = () => device.tryShell(`pidof ${appId}`).trim().split(/\s+/)[0] || null;
+
+/** What the app's process holds: counted before, between and after a row of recordings. A dump that cannot be read is named in it. */
 function processResources() {
-  const pid = device.tryShell(`pidof ${appId}`).trim().split(/\s+/)[0] || null;
-  const names = pid ? device.tryShell(`run-as ${appId} sh -c 'for t in /proc/${pid}/task/*; do cat $t/comm; done'`).split('\n').map((line) => line.trim()).filter(Boolean) : [];
-  const links = pid ? device.tryShell(`run-as ${appId} ls -l /proc/${pid}/fd`).split('\n').filter((line) => line.includes(' -> ')) : [];
+  const pid = processOf();
+  // Each list ends with a line of its own: one that breaks off is not taken for a short one. A thread
+  // or a descriptor that goes away while the list is made is not a list that broke off.
+  const asApp = (command) => (pid ? device.tryShell(`run-as ${appId} sh -c '${command}'`) : '');
+  const threads = asApp(`for t in /proc/${pid}/task/*; do cat $t/comm; done 2>/dev/null; echo ${END_OF_LIST}`);
+  const descriptors = asApp(`ls -l /proc/${pid}/fd 2>/dev/null; echo ${END_OF_LIST}`);
+  const maps = asApp(`cat /proc/${pid}/maps && echo ${END_OF_LIST}`);
   const camera = device.tryShell('dumpsys media.camera');
-  // The shared-memory regions of the process by the name their owner gave them: a descriptor of
-  // one says only "/dev/ashmem", the mapping says whose it is.
-  const regions = pid ? device.tryShell(`run-as ${appId} cat /proc/${pid}/maps`).split('\n').map((line) => /\/dev\/ashmem\/(\S+)/.exec(line)?.[1]).filter(Boolean) : [];
-  // What each descriptor is, with its numbers taken out, so that two snapshots can be compared kind by kind.
-  const tally = (values) => values.reduce((kinds, value) => ({ ...kinds, [value]: (kinds[value] ?? 0) + 1 }), {});
-  return {
-    pid,
-    threadKinds: tally(names.map((name) => name.replace(/(binder:)[0-9]+_[0-9A-F]+/i, '$1#_#').replace(/[0-9]+/g, '#'))),
-    sharedMemoryRegions: tally(regions.map((name) => name.replace(/[0-9]+/g, '#'))),
-    descriptorKinds: tally(links.map((line) => line.slice(line.indexOf(' -> ') + 4).trim().replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g, '<uuid>').replace(/[0-9]+/g, '#'))),
-    threads: names.length > 0 ? names.length : null,
-    codecThreads: names.length > 0 ? names.filter(isEncoderThread).length : null,
-    binderThreads: names.length > 0 ? names.filter(isBinderThread).length : null,
-    fileDescriptors: links.length > 0 ? links.length : null,
-    syncFiles: links.length > 0 ? links.filter((line) => line.includes('sync_file')).length : null,
-    sharedMemoryDescriptors: links.length > 0 ? links.filter((line) => line.includes('/dev/ashmem')).length : null,
-    hostPipes: links.length > 0 ? links.filter((line) => line.includes('/dev/goldfish_pipe')).length : null,
-    messageQueueRegions: links.length > 0 ? regions.filter((name) => name === 'MessageQueue').length : null,
-    otherSharedMemoryRegions: links.length > 0 ? regions.filter((name) => name !== 'MessageQueue').length : null,
-    cameraClients: (camera.match(new RegExp(`Client Package Name: ${appId.replace(/\./g, '\\.')}`, 'g')) ?? []).length,
-    ...memory(),
-  };
+  return { ...readProcess({ pid, pidAfter: processOf(), threads, descriptors, maps, camera, appId }), ...memory() };
 }
 
-defineCase('recording-cycles', 'Ten recordings in a row after two to warm up: ten playable files, and no growth in threads, file descriptors or camera clients (REC-E09)', async (t) => {
-  const audio = await audioWherePossible(t);
+/**
+ * REC-E09: two recordings to warm up and ten more, and what the process holds. The twelve
+ * recordings that were asked for are the ones that are judged: each is followed through the device
+ * log from its own mark, and one the log knows too little about makes the evidence incomplete, not
+ * the row shorter.
+ *
+ * The series is made by collectRecordingCycles() and judged by judgeRecordingCycles()
+ * (lib/recording.mjs), which the helper tests run as they are: this function makes the device
+ * calls, and reports what those two return through reportRecordingCycles(). It decides nothing
+ * about the evidence itself.
+ *
+ * @param {object} t
+ * @param {{ audio: boolean, limitMs?: number, fresh?: boolean }} how `limitMs`: each recording ends by its maxDuration and is
+ *   collected afterwards, instead of being stopped; `fresh`: in a process that has not recorded before
+ */
+async function recordingCycles(t, { audio, limitMs = 0, fresh = false }) {
+  if (fresh) {
+    // Recordings are counted from one in it, and nothing of an earlier case is in its process.
+    const former = processOf();
+    await relaunch();
+    const pid = processOf();
+    if (pid === null || pid === former) {
+      throw new Error(`the app was not started in a process of its own (${former} before, ${pid} after)`);
+    }
+  }
   await drainRecording();
   await t.start({ position: 'rear', ...FULL, disableAudio: !audio });
   const ledger = recordingLedger(t);
   const laidOut = size(boundLine().R);
   const aspect = laidOut ? laidOut.width / laidOut.height : null;
-  const rows = [];
-  const pid = processResources().pid;
-  // What the process holds before each recording, so that a recorder that stays can be traced to its recording.
-  const beforeEach = [];
-  let warm = null;
   let last = null;
-  for (let cycle = 1; cycle <= 12; cycle++) {
-    beforeEach.push(cycle === 3 ? warm : processResources());
-    const started = await ledger.start({});
-    await sleep(1200);
-    const stopped = await ledger.stop();
-    const readyAfterMs = await awaitReady(6000);
-    let details = null;
-    if (stopped.path) {
-      const bytes = device.readAppFile(appId, stopped.path);
-      details = bytes.length > 0 ? describeMp4(bytes) : null;
-    }
-    const video = details?.video[0] ?? null;
-    rows.push({
-      cycle,
-      start: brief(started),
-      stop: stopped.record.error ?? fileNameOf(stopped.path),
-      readyAfterMs,
-      seconds: video?.durationSeconds ?? null,
-      samples: video?.samples ?? null,
-      audioTracks: details?.audio.length ?? null,
-      good: started.outcome === 'resolved' && stopped.record.outcome === 'resolved' && readyAfterMs !== null && !!video && video.samples >= 5 && video.durationSeconds >= 0.7 && video.durationSeconds <= 3 && within(video.displayWidth / video.displayHeight, aspect, 0.02) && details.audio.length === (audio ? 1 : 0),
-    });
-    last = stopped.path;
-    if (cycle === 2) {
-      await sleep(1500);
-      warm = processResources();
-    }
-  }
-  // The last recorder is given time to be released before anything is counted; it is not waited for without a bound.
-  const made = () => recorderReleases(recorderLog()).filter((entry) => entry.pid === pid).slice(-12);
-  for (let waited = 0; waited < 6000 && made().some((entry) => entry.released === null); waited += 500) {
-    await sleep(500);
-  }
-  await sleep(1500);
-  const end = processResources();
-  const releases = made();
-  const counted = rows.slice(2);
+  const observed = await collectRecordingCycles({
+    snapshot: processResources,
+    mark: logMark,
+    log: recorderLog,
+    sleep,
+    record: async (cycle, mark) => {
+      const started = await ledger.start(limitMs > 0 ? { maxDuration: limitMs } : {});
+      let endedByItself = null;
+      if (limitMs > 0) {
+        // How long a recorder takes to its limit depends on the machine; that it gets there is judged.
+        endedByItself = started.outcome === 'resolved' ? (await awaitLog(mark, /recording #\d+ ended in RECORDING /, 20_000)) !== null : false;
+      } else {
+        await sleep(1200);
+      }
+      const stopped = await ledger.stop();
+      const readyAfterMs = await awaitReady(6000);
+      let details = null;
+      if (stopped.path) {
+        const bytes = device.readAppFile(appId, stopped.path);
+        details = bytes.length > 0 ? describeMp4(bytes) : null;
+      }
+      const video = details?.video[0] ?? null;
+      last = stopped.path;
+      return {
+        start: brief(started),
+        ...(limitMs > 0 ? { endedByItself } : {}),
+        stop: stopped.record.error ?? fileNameOf(stopped.path),
+        readyAfterMs,
+        seconds: video?.durationSeconds ?? null,
+        samples: video?.samples ?? null,
+        audioTracks: details?.audio.length ?? null,
+        good: started.outcome === 'resolved' && endedByItself !== false && stopped.record.outcome === 'resolved' && readyAfterMs !== null && !!video && video.samples >= 5 && video.durationSeconds >= 0.7 && video.durationSeconds <= 3 && within(video.displayWidth / video.displayHeight, aspect, 0.02) && details.audio.length === (audio ? 1 : 0),
+      };
+    },
+  });
+  const { rows, attempts, beforeEach, warm, end } = observed;
+  const counted = rows.slice(CYCLES.warmUp);
   const names = counted.map((row) => row.stop);
   t.check({
     id: 'ten-files',
-    title: 'Each of the ten recordings started, stopped with a file of its own name, left the preview ready again, and its file has a video track of 0.7 to 3 s with samples, the shape of the rectangle, and the audio track that was asked for',
+    title: `Each of the ten recordings started, ${limitMs > 0 ? `ended by itself at maxDuration ${limitMs} and was collected` : 'stopped'} with a file of its own name, left the preview ready again, and its file has a video track of 0.7 to 3 s with samples, the shape of the rectangle, and the audio track that was asked for`,
     pass: counted.length === 10 && counted.every((row) => row.good) && new Set(names).size === 10,
     actual: rows,
   });
-  const growth = judgeResourceGrowth(warm, end, 10);
-  t.check({
-    id: 'no-growth',
-    title: "After the ten recordings the same process holds no more threads of its own than after the warm-up (4 allowed for pools that come and go; the system's binder pool is reported and stays a pool), fewer than one more file descriptor for each recording (at most 8), no more shared memory of its own (4 mappings allowed), and as many camera clients as before; what the platform's encoder leaves is counted in the next check",
-    pass: growth.own.pass,
-    actual: { growth: growth.own, afterWarmUp: warm, afterTen: end },
+  // The four checks about the evidence, the known difference P1 and the notes about P4: all of it decided in lib/recording.mjs.
+  const { missingEvidence, early, growth, recorders, release } = reportRecordingCycles(t, observed, {
+    sdk: info.sdk,
+    verifiedEmulator: VERIFIED.verifiedEmulator,
+    markChanged: (id, decision) => report.markChanged(id, decision),
   });
-  t.check({
-    id: 'encoder-threads',
-    title: "The platform's encoder leaves nothing in the process: no thread of an encoder node (C2OMXNode, C2NodeImpl), no sync_file descriptor, no shared memory of a message queue and no pipe to the emulator's host stays for a recording that has ended (what comes and goes: 4 descriptors of a kind, 12 mappings)",
-    pass: growth.encoder.kind === 'none',
-    actual: growth.encoder,
-  });
-  const release = judgeReleases(releases, beforeEach, end);
-  t.check({
-    id: 'recorders-released',
-    title: "CameraX logged for each of the twelve recorders that its video encoder can be released. A recorder for which it did not is listed as kept - the process still holds threads and descriptors it did not have before that recording - or as one whose release was not seen",
-    pass: releases.length === 12 && release.missing.length === 0,
-    actual: { recorders: releases.length, ...release },
-  });
-  if (release.missing.length > 0) {
-    // Finding P4 of stage 3C, whose cause is open: a failure, and not a known difference.
-    t.note(`P4: no release was seen for ${release.missing.map((entry) => `recording #${entry.recording} (finalised ${entry.finalized}, ${entry.state}: own threads ${entry.ownThreads}, own descriptors ${entry.ownFileDescriptors} since before it)`).join(', ')}`);
-  }
-  if (growth.encoder.kind === 'one-for-each-recording') {
-    // Known, and not the plugin's: reported under its own name, never as passed.
-    report.markChanged(`${t.id}/encoder-threads`, 'P1');
-    t.note(`P1: ${growth.encoder.threads} thread(s) of an encoder node, ${growth.encoder.syncFiles} sync_file descriptor(s), ${growth.encoder.sharedMemoryDescriptors} descriptor(s) of shared memory (${growth.encoder.messageQueueRegions} more mappings named MessageQueue) and ${growth.encoder.hostPipes} pipe(s) to the emulator's host stayed after ten recordings. A MediaCodec encoder that is reset, configured again with its persistent input surface and released without another start leaves them on this Android image - which is what CameraX's recorder does with its encoder when a recording has ended; a bare MediaCodec does the same without a camera (CodecThreadProbe in the stage 3C evidence). The plugin's own threads and descriptors are judged in ${t.id}/no-growth`);
-  }
-  measurements.recordingCycles = { afterWarmUp: warm, afterTen: end, growth, rows, releases, release, beforeEach };
   const still = await t.call('still-after', 'capture', {});
   const decoded = still.bytes ? await decodeJpeg(still.bytes) : null;
   const crashes = device
@@ -4162,8 +4141,38 @@ defineCase('recording-cycles', 'Ten recordings in a row after two to warm up: te
     await judgeRecording(t, 'last-file', last, { audio, seconds: [0.7, 3], aspect });
   }
   ledger.settled();
+  // What was measured goes on through the end of the preview. Nothing is judged by it.
+  const teardown = [{ afterStopMs: null, ...processResources() }];
   await t.stop();
+  const stoppedAt = Date.now();
+  for (const wait of [0, 2000, 3000]) {
+    await sleep(wait);
+    teardown.push({ afterStopMs: Date.now() - stoppedAt, ...processResources() });
+  }
+  const afterTeardown = rawGrowth(end, teardown.at(-1));
+  t.note(`measured differences: the first two recordings: ${describeGrowth(early)}; the ten after them: ${describeGrowth(growth.raw)}; from there to ${teardown.at(-1).afterStopMs} ms after the stop of the preview: ${describeGrowth(afterTeardown)}`);
+  (measurements.recordingCycles ??= {})[t.id] = { audio, limitMs, fresh, baseline: beforeEach[0], afterWarmUp: warm, afterTen: end, evidence: missingEvidence, earlyCycles: early, growth, rows, attempts, recorders, release, beforeEach, teardown, teardownGrowth: afterTeardown };
+}
+
+defineCase('recording-cycles', 'Ten recordings in a row after two to warm up: ten playable files, and no growth in threads, file descriptors or camera clients (REC-E09)', async (t) => {
+  await recordingCycles(t, { audio: await audioWherePossible(t) });
 });
+
+for (const [name, how] of [
+  ['manual-audio', { audio: true }],
+  ['manual-silent', { audio: false }],
+  ['limit-audio', { audio: true, limitMs: 1200 }],
+  ['limit-silent', { audio: false, limitMs: 1200 }],
+]) {
+  defineCase(`recording-cycles-${name}`, `The same from the first recording of a process that was started for it: ${how.limitMs ? `each ends by its maxDuration of ${how.limitMs} ms` : 'each is stopped'}, ${how.audio ? 'with' : 'without'} audio (REC-E09)`, async (t) => {
+    const refusal = how.audio ? await microphoneAs(true) : null;
+    if (refusal !== null) {
+      t.skip({ id: 'all', title: 'Twelve recordings with audio', reason: refusal });
+      return;
+    }
+    await recordingCycles(t, { ...how, fresh: true });
+  });
+}
 
 /**
  * Withdraws the microphone permission so that the system will show its dialog; a skip with the
@@ -4757,12 +4766,14 @@ try {
 
   // Every recorder of the run, with what CameraX logged about its release: evidence for finding P4 of
   // stage 3C, not a check. A line that is missing here is an observation that is missing.
-  const recorders = recorderReleases(recorderLog());
-  if (recorders.length > 0) {
-    const unseen = recorders.filter((entry) => entry.finalized !== null && entry.released === null);
-    const unended = recorders.filter((entry) => entry.finalized === null && entry.released === null);
-    measurements.recorders = { all: recorders.length, releaseSeen: recorders.length - unseen.length - unended.length, releaseNotSeen: unseen, neverFinalised: unended, ledger: recorders };
-    report.note(`recorders in this run's log: ${recorders.length}; release seen for ${recorders.length - unseen.length - unended.length}, not seen for ${unseen.length}${unseen.length > 0 ? ` (${unseen.map((entry) => `#${entry.recording} of process ${entry.pid}, finalised ${entry.finalized}`).join('; ')})` : ''}, never finalised ${unended.length}`);
+  const { rows, unmatched } = recorderLedger(recorderLog());
+  const recorders = rows.filter((row) => row.state !== 'no recorder');
+  if (recorders.length > 0 || unmatched.length > 0) {
+    const inState = (state) => recorders.filter((row) => row.state === state);
+    const named = (some) => (some.length > 0 ? ` (${some.map((row) => `#${row.recording} of process ${row.pid}, accepted ${row.accepted}${row.finalized ? `, finalised ${row.finalized}` : ''}${row.problems.length > 0 ? `: ${row.problems.join(', ')}` : ''}`).join('; ')})` : '');
+    const [seen, unseen, unended, incomplete] = ['release seen', 'no release seen', 'never finalised', 'incomplete'].map(inState);
+    measurements.recorders = { all: recorders.length, releaseSeen: seen.length, releaseNotSeen: unseen, neverFinalised: unended, incomplete, unmatched, ledger: rows };
+    report.note(`recorders in this run's log: ${recorders.length}; release seen for ${seen.length}, not seen for ${unseen.length}${named(unseen)}, never finalised ${unended.length}${named(unended)}, logged incompletely ${incomplete.length}${named(incomplete)}; events that belong to no recording: ${unmatched.length}`);
   }
   writeFileSync(join(outDir, 'logcat.txt'), device.adbRaw(['logcat', '-d', '-v', 'time', '-s', `${LOG_TAG}:V`, 'CameraPreview:V', 'AndroidRuntime:E', 'Capacitor:E']));
   // Before the report is written, so that the report says whether the device is as it was.

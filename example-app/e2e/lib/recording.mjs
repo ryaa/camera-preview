@@ -158,78 +158,207 @@ export function describeEnd(recording) {
   return { endedIn: end?.in ?? null, file: end?.file ?? null, error: end?.error ?? null, retained: end?.retained ?? null, finalize: finalize?.error ?? null, durationMs: finalize?.durationMs ?? null, bytes: finalize?.bytes ?? null, audioState: finalize?.audioState ?? null };
 }
 
-/** The thread a Codec2 encoder node runs on: "C2OMXNode" up to Android 14, "C2NodeImpl" after it. */
+/** The name of the thread a Codec2 encoder node runs on: "C2OMXNode" up to Android 14, "C2NodeImpl" after it. */
 export const isEncoderThread = (name) => /^C2(OMXNode|NodeImpl)/.test(name);
-/** A thread of the process's binder pool. The system starts them on demand, up to the pool's own limit; they never end. */
+/** The name of a thread of the process's binder pool. The system starts them on demand, up to the pool's own limit; they never end. */
 export const isBinderThread = (name) => /^binder:/i.test(name);
 
+/** Written by the device's shell behind a list, so that a list that broke off is told from a short one. */
+export const END_OF_LIST = 'cph-end-of-list';
+
 /**
- * What the app's process holds after a row of recordings, against what it held after the warm-up.
+ * The lines after a mark, oldest first; null when the mark is not in the log. A mark is the last
+ * thing on its line and is compared as a whole: `…-1` is not found in `…-12`, or a case that sets
+ * more than a few marks would be judged by the log after a later one.
  *
- * Three things are told apart.
- *
- * The plugin's, CameraX's and the app's own threads and descriptors must not grow with the number
- * of recordings.
- *
- * The platform's encoder is counted on its own: on the Android images tried, a MediaCodec encoder
- * that was reset, configured again with its persistent input surface and released without another
- * start - which is what CameraX's recorder does with its encoder when a recording has ended -
- * stays in the process: the thread of its node (isEncoderThread), its fences (sync_file
- * descriptors), the shared memory of its buffer pool's message queues (ashmem descriptors, mapped
- * under the name "MessageQueue") and, on an emulator, the pipe to the host that such a thread
- * opened (/dev/goldfish_pipe). That is reproduced with a bare MediaCodec and no camera (the
- * CodecThreadProbe of the stage 3C evidence). It is reported as a known difference (P1) only when
- * it is that, and all of it: there is at least one such thread and at most one for each recording,
- * and whatever else grew is no more than those threads account for - two fences, two descriptors of
- * shared memory and two pipes each, and three mapped message queues for each descriptor of shared
- * memory, which is what was seen on every image. Growth of any of these without the thread that
- * would explain it, or beyond it, fails and is named. "Nothing" means nothing of any kind: a few
- * descriptors and mappings come and go with the camera's own streams, and no more is excused.
- *
- * The binder pool is the system's: it is reported, and is not counted as the plugin's as long as
- * it stays a pool (at most 32 threads).
- *
- * A descriptor of shared memory says only "/dev/ashmem"; whose it is, is read from the names of
- * the mappings. Shared memory under any other name than "MessageQueue" is the app's own: the
- * WebView takes and returns blocks of it while a recording runs. In every measured step the
- * descriptors grew by a third of the queues' mappings and by the other mappings, to within three:
- * a descriptor and its mapping are not always seen in the same moment. So the queues' own
- * descriptors are taken to lie between the count itself and the count without the app's blocks,
- * and a block the WebView returned neither hides one that the encoder kept nor stands for it.
- *
- * @param {{ threads: number, codecThreads: number, binderThreads: number, fileDescriptors: number, syncFiles: number,
- *   sharedMemoryDescriptors: number, hostPipes: number, messageQueueRegions: number, otherSharedMemoryRegions: number,
- *   cameraClients: number, pid: string|null }} warm
- * @param {typeof warm} end
- * @param {number} recordings how many recordings were made between the two
- * @returns {{ own: { pass: boolean, threads: number, binderThreads: number, fileDescriptors: number, sharedMemoryRegions: number, cameraClients: number, sameProcess: boolean },
- *   encoder: { kind: 'none'|'one-for-each-recording'|'more', threads: number, syncFiles: number, sharedMemoryDescriptors: number, messageQueueRegions: number, hostPipes: number, unexplained: string[] } }}
- *   `own.threads` leaves out the encoder's and the binder pool's; `own.fileDescriptors` leaves out the
- *   fences, the shared memory and the host pipes, which the encoder part counts;
- *   `own.sharedMemoryRegions` is the growth of the mappings that are not message queues;
- *   `encoder.unexplained` names what makes `kind` "more"
+ * @param {string[]} log the log, oldest first
+ * @param {string} mark
+ * @returns {string[]|null}
  */
-export function judgeResourceGrowth(warm, end, recordings) {
-  const fields = ['threads', 'codecThreads', 'binderThreads', 'fileDescriptors', 'syncFiles', 'sharedMemoryDescriptors', 'hostPipes', 'messageQueueRegions', 'otherSharedMemoryRegions', 'cameraClients'];
-  const readable = [warm, end].every((state) => !!state && fields.every((field) => Number.isInteger(state[field])));
-  if (!readable) {
+export function linesAfterMark(log, mark) {
+  const at = log.findLastIndex((line) => line.trimEnd().split(/\s/).at(-1) === mark);
+  return at < 0 ? null : log.slice(at + 1);
+}
+
+/** Every number a snapshot of the process has to have; one that is missing makes the snapshot unusable, not zero. */
+const COUNTS = ['threads', 'codecThreads', 'binderThreads', 'fileDescriptors', 'syncFiles', 'sharedMemoryDescriptors', 'hostPipes', 'messageQueueRegions', 'otherSharedMemoryRegions', 'cameraClients'];
+
+/**
+ * What the app's process holds, counted from what the device printed about it. A dump that is
+ * missing, broken off or not what it should be leaves its counts null and is named in
+ * `unreadable`: nothing is counted as "none" because nothing could be read.
+ *
+ * @param {object} read
+ * @param {string|null} read.pid the process before anything was read
+ * @param {string|null} read.pidAfter the process after everything was read
+ * @param {string} read.threads the names of its threads, one a line, then END_OF_LIST
+ * @param {string} read.descriptors `ls -l` of its descriptors, then END_OF_LIST
+ * @param {string} read.maps its mappings, then END_OF_LIST
+ * @param {string} read.camera `dumpsys media.camera`
+ * @param {string} read.appId
+ */
+export function readProcess({ pid, pidAfter, threads, descriptors, maps, camera, appId }) {
+  const unreadable = [];
+  const linesOf = (text, what) => {
+    const lines = String(text ?? '').split('\n').map((line) => line.trim()).filter(Boolean);
+    if (lines.at(-1) !== END_OF_LIST) {
+      unreadable.push(what);
+      return null;
+    }
+    return lines.slice(0, -1);
+  };
+  const usable = (lines, what) => {
+    if (lines !== null && lines.length === 0) {
+      unreadable.push(what);
+      return null;
+    }
+    return lines;
+  };
+  if (!pid) {
+    unreadable.push('the process');
+  } else if (pid !== pidAfter) {
+    unreadable.push(`the process, which was ${pid} before and ${pidAfter ?? 'gone'} after it was read`);
+  }
+  const names = usable(linesOf(threads, 'its threads'), 'its threads');
+  const links = usable(linesOf(descriptors, 'its descriptors')?.filter((line) => line.includes(' -> ')) ?? null, 'its descriptors');
+  const mapped = usable(linesOf(maps, 'its mappings')?.filter((line) => /^[0-9a-f]+-[0-9a-f]+ /.test(line)) ?? null, 'its mappings');
+  const dump = String(camera ?? '');
+  const cameraRead = dump.includes('Service global info') && dump.includes('Active Camera Clients') && !/DUMP TIMEOUT/.test(dump);
+  if (!cameraRead) {
+    unreadable.push('the dump of the camera service');
+  }
+  // The mappings of shared memory by the name their owner gave them: a descriptor of one says only
+  // "/dev/ashmem".
+  const regions = mapped?.map((line) => /\/dev\/ashmem\/(\S+)/.exec(line)?.[1]).filter(Boolean) ?? null;
+  const count = (values, wanted) => (values === null ? null : values.filter(wanted).length);
+  // What each one is, with its numbers taken out, so that two snapshots can be compared kind by kind.
+  const tally = (values) => (values ?? []).reduce((kinds, value) => ({ ...kinds, [value]: (kinds[value] ?? 0) + 1 }), {});
+  return {
+    pid: pid || null,
+    unreadable,
+    threadKinds: tally(names?.map((name) => name.replace(/(binder:)[0-9]+_[0-9A-F]+/i, '$1#_#').replace(/[0-9]+/g, '#'))),
+    sharedMemoryRegions: tally(regions?.map((name) => name.replace(/[0-9]+/g, '#'))),
+    descriptorKinds: tally(links?.map((line) => line.slice(line.indexOf(' -> ') + 4).trim().replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g, '<uuid>').replace(/[0-9]+/g, '#'))),
+    threads: count(names, () => true),
+    codecThreads: count(names, isEncoderThread),
+    binderThreads: count(names, isBinderThread),
+    fileDescriptors: count(links, () => true),
+    syncFiles: count(links, (line) => line.includes('sync_file')),
+    sharedMemoryDescriptors: count(links, (line) => line.includes('/dev/ashmem')),
+    hostPipes: count(links, (line) => line.includes('/dev/goldfish_pipe')),
+    messageQueueRegions: count(regions, (name) => name === 'MessageQueue'),
+    otherSharedMemoryRegions: count(regions, (name) => name !== 'MessageQueue'),
+    cameraClients: cameraRead ? (dump.match(new RegExp(`Client Package Name: ${appId.replace(/\./g, '\\.')}(?![\\w.])`, 'g')) ?? []).length : null,
+  };
+}
+
+/** @returns {string[]} what one snapshot lacks, each as the end of a sentence about it; nothing when it was read in full and says whose it is */
+function lacking(state) {
+  if (!state) {
+    return ['is missing'];
+  }
+  const problems = [];
+  const without = COUNTS.filter((field) => !Number.isInteger(state[field]));
+  if (without.length > 0 || state.unreadable?.length > 0) {
+    problems.push(`is incomplete: ${[...(state.unreadable ?? []), ...without.map((field) => `no ${field}`)].join(', ')}`);
+  }
+  if (!state.pid) {
+    problems.push('does not say which process it is of');
+  }
+  return problems;
+}
+
+/** @returns {string[]} why two snapshots cannot be compared; nothing when they can */
+function incomparable(first, second) {
+  const problems = [];
+  for (const [which, state] of [['the first', first], ['the second', second]]) {
+    lacking(state).forEach((problem) => problems.push(`${which} snapshot ${problem}`));
+  }
+  if (first?.pid && second?.pid && first.pid !== second.pid) {
+    problems.push(`the snapshots are of two processes, ${first.pid} and ${second.pid}`);
+  }
+  return problems;
+}
+
+/** The measured difference of two snapshots, count by count, as it is. A count that one of them does not have is null. */
+export const rawGrowth = (first, second) =>
+  Object.fromEntries(COUNTS.map((field) => [field, Number.isInteger(first?.[field]) && Number.isInteger(second?.[field]) ? second[field] - first[field] : null]));
+
+/**
+ * The same difference with some names taken out: the threads named like an encoder node or like
+ * the binder pool, and the descriptors of fences, of shared memory and of the emulator's host
+ * pipes, which are judged on their own. A name says what a thing is called and not whose it is.
+ */
+const adjustedGrowth = (raw) => ({
+  threads: raw.threads - raw.codecThreads - raw.binderThreads,
+  fileDescriptors: raw.fileDescriptors - raw.syncFiles - raw.sharedMemoryDescriptors - raw.hostPipes,
+  sharedMemoryRegions: raw.otherSharedMemoryRegions,
+});
+
+/**
+ * What the app's process holds after a row of recordings, against what it held before them.
+ *
+ * `raw` is what was measured. `rest` is the same with the names below taken out; it must not grow
+ * with the number of recordings, whoever's the threads and descriptors are.
+ *
+ * `encoder` is what was taken out, judged on its own: on the Android images tried, a MediaCodec
+ * encoder that was reset, configured again with its persistent input surface and released without
+ * another start - which is what CameraX's recorder does with its encoder when a recording has
+ * ended - leaves in the process a thread with the name of its node (isEncoderThread), fences
+ * (sync_file descriptors), shared memory (ashmem descriptors, mapped under the name "MessageQueue")
+ * and, on an emulator, a pipe to the host (/dev/goldfish_pipe). That is reproduced with a bare
+ * MediaCodec and no camera (the CodecThreadProbe of the stage 3C evidence). Growth is reported as
+ * that known difference (P1) only when it is that, and all of it: there is exactly one such thread
+ * for each recording, and whatever else grew is no more than those threads account for - two
+ * fences, two descriptors of shared memory and two pipes each, and three mapped message queues for
+ * each descriptor of shared memory, which is what was seen on every image. Fewer threads than
+ * recordings are not one for each and are named as what they are; more of them, or growth of any
+ * of these without the thread that would explain it, or beyond it, fails and is named. "Nothing"
+ * means nothing of any kind: a few descriptors and mappings come and go with the camera's own
+ * streams, and no more is excused.
+ *
+ * The threads with the names of the binder pool are the system's to start: they are reported, and
+ * do not count as growth as long as they stay a pool (at most 32).
+ *
+ * A descriptor of shared memory says only "/dev/ashmem"; what it is called is read from the names
+ * of the mappings. In every measured step the descriptors grew by a third of the queues' mappings
+ * and by the other mappings, to within three: a descriptor and its mapping are not always seen in
+ * the same moment. So the queues' own descriptors are taken to lie between the count itself and
+ * the count without the other blocks, and a block that was returned neither hides one that stayed
+ * nor stands for it.
+ *
+ * Nothing is judged from snapshots that are missing, incomplete or of two processes, nor when
+ * fewer recordings were made between them than the case intended, nor when the caller knows of
+ * anything else that is missing (`also`): `evidence` is "incomplete" then, `incomplete` says why,
+ * neither part passes and the encoder's part is of no kind. What was measured stays in `raw`.
+ *
+ * @param {ReturnType<typeof readProcess>|null} warm
+ * @param {ReturnType<typeof readProcess>|null} end
+ * @param {number} recordings how many recordings the case intended between the two
+ * @param {number} [made] how many recordings are known to have been made and finalised between them
+ * @param {string[]} [also] what else makes the evidence of the case incomplete, whatever the two snapshots say
+ * @returns {{ evidence: 'complete'|'incomplete', incomplete: string[], raw: Record<string, number|null>,
+ *   rest: { pass: boolean, threads: number|null, binderThreads: number|null, fileDescriptors: number|null, sharedMemoryRegions: number|null, cameraClients: number|null },
+ *   encoder: { kind: 'none'|'one-for-each-recording'|'fewer-than-recordings'|'more'|'unknown', threads: number|null, syncFiles: number|null, sharedMemoryDescriptors: number|null, messageQueueRegions: number|null, hostPipes: number|null, unexplained: string[] } }}
+ */
+export function judgeResourceGrowth(warm, end, recordings, made = recordings, also = []) {
+  const incomplete = incomparable(warm, end);
+  if (made !== recordings) {
+    incomplete.push(`${made} of the ${recordings} recordings between the snapshots are known to have been made and finalised`);
+  }
+  incomplete.push(...also);
+  const raw = rawGrowth(warm, end);
+  const { codecThreads, binderThreads, syncFiles, sharedMemoryDescriptors, hostPipes, messageQueueRegions, cameraClients } = raw;
+  if (incomplete.length > 0) {
     return {
-      own: { pass: false, threads: NaN, binderThreads: NaN, fileDescriptors: NaN, sharedMemoryRegions: NaN, cameraClients: NaN, sameProcess: false },
-      encoder: { kind: 'more', threads: NaN, syncFiles: NaN, sharedMemoryDescriptors: NaN, messageQueueRegions: NaN, hostPipes: NaN, unexplained: ['a snapshot that is missing or incomplete cannot be judged'] },
+      evidence: 'incomplete',
+      incomplete,
+      raw,
+      rest: { pass: false, threads: null, binderThreads: null, fileDescriptors: null, sharedMemoryRegions: null, cameraClients: null },
+      encoder: { kind: 'unknown', threads: codecThreads, syncFiles, sharedMemoryDescriptors, messageQueueRegions, hostPipes, unexplained: ['the evidence is incomplete'] },
     };
   }
-  const grown = (field) => end[field] - warm[field];
-  const sameProcess = warm.pid !== null && warm.pid === end.pid;
-  const codecThreads = grown('codecThreads');
-  const binderThreads = grown('binderThreads');
-  const syncFiles = grown('syncFiles');
-  const sharedMemoryDescriptors = grown('sharedMemoryDescriptors');
-  const hostPipes = grown('hostPipes');
-  const messageQueueRegions = grown('messageQueueRegions');
-  const threads = grown('threads') - codecThreads - binderThreads;
-  const fileDescriptors = grown('fileDescriptors') - syncFiles - sharedMemoryDescriptors - hostPipes;
-  const sharedMemoryRegions = grown('otherSharedMemoryRegions');
-  const cameraClients = grown('cameraClients');
+  const { threads, fileDescriptors, sharedMemoryRegions } = adjustedGrowth(raw);
   // Descriptors come and go with the camera's own streams, and each one of shared memory brings
   // the mappings of its queues.
   const FEW = 4;
@@ -261,17 +390,27 @@ export function judgeResourceGrowth(warm, end, recordings) {
       unexplained.push(`${messageQueueRegions} mappings of message queues ${without}`);
     }
   }
-  const kind = codecThreads <= 0 && steady ? 'none' : codecThreads >= 1 && unexplained.length === 0 ? 'one-for-each-recording' : 'more';
+  let kind = 'more';
+  if (codecThreads <= 0 && steady) {
+    kind = 'none';
+  } else if (codecThreads >= 1 && unexplained.length === 0) {
+    kind = codecThreads === recordings ? 'one-for-each-recording' : 'fewer-than-recordings';
+    if (kind === 'fewer-than-recordings') {
+      unexplained.push(`${codecThreads} encoder thread(s) for ${recordings} recordings are not one for each`);
+    }
+  }
   return {
-    own: {
+    evidence: 'complete',
+    incomplete,
+    raw,
+    rest: {
       // Descriptors: fewer than one for each recording, whatever the number of recordings - one each is a leak.
-      pass: sameProcess && threads <= 4 && end.binderThreads <= 32 && fileDescriptors <= Math.min(8, recordings - 1) && sharedMemoryRegions <= 4 && cameraClients === 0,
+      pass: threads <= 4 && end.binderThreads <= 32 && fileDescriptors <= Math.min(8, recordings - 1) && sharedMemoryRegions <= 4 && cameraClients === 0,
       threads,
       binderThreads,
       fileDescriptors,
       sharedMemoryRegions,
       cameraClients,
-      sameProcess,
     },
     encoder: { kind, threads: codecThreads, syncFiles, sharedMemoryDescriptors, messageQueueRegions, hostPipes, unexplained },
   };
@@ -279,95 +418,582 @@ export function judgeResourceGrowth(warm, end, recordings) {
 
 const LOG_LINE = /^(\d\d-\d\d) (\d\d):(\d\d):(\d\d\.\d{3}) \w\/([^(]+?)\s*\(\s*(\d+)\): (.*)$/;
 
+const RECORDER_EVENTS = [
+  ['mark', /^(\S*runner-mark-\S+)\s*$/, (match) => ({ mark: match[1] })],
+  ['accepted', /^recording #(\d+) accepted /, (match) => ({ recording: Number(match[1]) })],
+  ['started', /^recorder started for recording #(\d+) /, (match) => ({ recording: Number(match[1]) })],
+  ['confirmed', /^recorder: Start of recording #(\d+)/, (match) => ({ recording: Number(match[1]) })],
+  ['finalized', /^recorder: Finalize of recording #(\d+) error=(\w+)/, (match) => ({ recording: Number(match[1]), error: match[2] })],
+  ['created', /^VideoEncoder is created\. (\S+)/, (match) => ({ encoder: match[1].split('.').at(-1) })],
+  ['releasable', /^VideoEncoder can be released: (\S+)/, (match) => ({ encoder: match[1].split('.').at(-1) })],
+];
+
 /**
- * What the device log says about the release of each recorder: CameraX's Recorder logs, for every
- * recording, the video encoder it created and, when it has let go of it, that the encoder "can be
- * released". A recording whose second line is missing is finding P4 of stage 3C: its encoder, audio
- * source, GL thread and buffers stayed in the process in the cases that were looked into.
- *
- * A line that is missing is an observation that is missing, and no more than that: `releases` says
- * what was seen, and `judgeReleases` holds it against what the process has.
+ * The lines about recorders, as events in the order they were logged: the backend's own about each
+ * recording, and CameraX's about the video encoder it created for one and, later, that this
+ * encoder "can be released".
  *
  * @param {string[]} lines lines of `logcat -v time` with the tags Recorder and CameraXPreviewSession, oldest first
- * @returns {Array<{ pid: string, encoder: string, recording: number|null, created: string, finalized: string|null, error: string|null,
- *   released: string|null, releasedAfterMs: number|null }>} one entry for each encoder, in the order they were created;
- *   `releasedAfterMs` counts from the Finalize event of the recording
  */
-export function recorderReleases(lines) {
-  const entries = [];
-  const last = (pid, wanted) => entries.findLast((entry) => entry.pid === pid && wanted(entry)) ?? null;
-  const at = new Map();
-  // The encoder is created on another thread than the recorder is started on: either line may be first.
-  const startedFirst = new Map();
+export function recorderEvents(lines) {
+  const events = [];
   for (const line of lines) {
     const parts = LOG_LINE.exec(line);
     if (!parts) {
       continue;
     }
     const [, , hours, minutes, seconds, , pid, text] = parts;
-    const time = `${hours}:${minutes}:${seconds}`;
-    const ms = Math.round((Number(hours) * 3600 + Number(minutes) * 60 + Number(seconds)) * 1000);
-    let match;
-    if ((match = /VideoEncoder is created\. (\S+)/.exec(text))) {
-      entries.push({ pid, encoder: match[1].split('.').at(-1), recording: startedFirst.get(pid) ?? null, created: time, finalized: null, error: null, released: null, releasedAfterMs: null });
-      startedFirst.delete(pid);
-    } else if ((match = /recorder started for recording #(\d+) /.exec(text))) {
-      const entry = last(pid, () => true);
-      if (entry && entry.recording === null) {
-        entry.recording = Number(match[1]);
-      } else {
-        startedFirst.set(pid, Number(match[1]));
-      }
-    } else if ((match = /recorder: Finalize of recording #(\d+) error=(\w+)/.exec(text))) {
-      const entry = last(pid, (each) => each.recording === Number(match[1]));
-      if (entry && entry.finalized === null) {
-        Object.assign(entry, { finalized: time, error: match[2] });
-        at.set(entry, ms);
-      }
-    } else if ((match = /VideoEncoder can be released: (\S+)/.exec(text))) {
-      const entry = last(pid, (each) => each.encoder === match[1].split('.').at(-1));
-      if (entry && entry.released === null) {
-        entry.released = time;
-        const since = at.get(entry);
-        // A day has passed since when the clock went back.
-        entry.releasedAfterMs = since === undefined ? null : ms >= since ? ms - since : ms - since + 86_400_000;
+    for (const [kind, pattern, read] of RECORDER_EVENTS) {
+      const match = pattern.exec(text);
+      if (match) {
+        events.push({
+          kind,
+          pid,
+          time: `${hours}:${minutes}:${seconds}`,
+          ms: Math.round((Number(hours) * 3600 + Number(minutes) * 60 + Number(seconds)) * 1000),
+          ...read(match),
+        });
+        break;
       }
     }
   }
-  return entries;
+  return events;
 }
 
-/** What the plugin, CameraX and the app hold of their own: without the encoder node, the binder pool and what belongs to them. */
-const ownOf = (state) => ({
-  threads: state.threads - state.codecThreads - state.binderThreads,
-  fileDescriptors: state.fileDescriptors - state.syncFiles - state.sharedMemoryDescriptors - state.hostPipes,
-});
+const withoutMs = (event) => Object.fromEntries(Object.entries(event).filter(([name]) => name !== 'ms'));
+/** From one event to a later one, in ms; negative when the log has them the other way round. A clock that passed midnight is seen by its size. */
+const elapsed = (from, to) => {
+  const difference = to.ms - from.ms;
+  return difference < -43_200_000 ? difference + 86_400_000 : difference;
+};
 
 /**
- * Tells a recorder that was not seen to be released from one that was kept. For each recording
- * without the release line, what the process held of its own right before the recording is compared
- * with what it holds at the end. A recording that was never finalised - its process ended first - says
- * nothing about a release either way.
+ * One recording, from the events of its own stretch of the log. What belongs to it is taken by the
+ * process and the number of the recording, or by the process and the identity of its encoder, and
+ * only from where it can be; what is missing, or there twice, is named and nothing else is taken
+ * in its place.
  *
- * @param {ReturnType<typeof recorderReleases>} releases of the recordings that were made one after the other
- * @param {Array<object|null>} before the resources of the process before each of them, in the same order
- * @param {object|null} end the resources of the process after the last one
- * @returns {{ released: number, missing: Array<{ recording: number|null, encoder: string, finalized: string|null, state: 'kept'|'no release seen'|'never finalised',
- *   ownThreads: number|null, ownFileDescriptors: number|null }> }} `kept`: the process still has at least two threads
- *   and ten descriptors more than before that recording. A recorder set that stayed had more of both
+ * @param {Array<object>} events every event
+ * @param {{ pid: string|null, from: number, to: number, recording?: number|null }} stretch the process, and the events between
+ *   which the recording was accepted, given an encoder and started
+ * @param {Set<object>} used the events that some recording has been given
  */
-export function judgeReleases(releases, before, end) {
-  const missing = [];
-  releases.forEach((entry, index) => {
-    if (entry.released !== null) {
-      return;
+function followRecording(events, { pid, from, to, recording = null }, used) {
+  const problems = [];
+  const row = { pid, recording: null, encoder: null, accepted: null, created: null, started: null, confirmed: null, finalized: null, error: null, releasable: null, releasableAfterMs: null, state: 'incomplete', problems };
+  const within = events.slice(from, to).filter((event) => event.pid === pid);
+  const one = (found, what) => {
+    found.forEach((event) => used.add(event));
+    if (found.length === 1) {
+      return found[0];
     }
-    const warm = before[index];
-    const known = [warm, end].every((state) => !!state && ['threads', 'codecThreads', 'binderThreads', 'fileDescriptors', 'syncFiles', 'sharedMemoryDescriptors', 'hostPipes'].every((field) => Number.isInteger(state[field])));
-    const ownThreads = known ? ownOf(end).threads - ownOf(warm).threads : null;
-    const ownFileDescriptors = known ? ownOf(end).fileDescriptors - ownOf(warm).fileDescriptors : null;
-    const kept = known && ownThreads >= 2 && ownFileDescriptors >= 10;
-    missing.push({ recording: entry.recording, encoder: entry.encoder, finalized: entry.finalized, state: entry.finalized === null ? 'never finalised' : kept ? 'kept' : 'no release seen', ownThreads, ownFileDescriptors });
+    problems.push(found.length === 0 ? `${what} is not in the log` : `${what} is in the log ${found.length} times`);
+    return null;
+  };
+  const accepted = within.filter((event) => event.kind === 'accepted' && (recording === null || event.recording === recording));
+  if (accepted.length !== 1) {
+    accepted.forEach((event) => used.add(event));
+    problems.push(accepted.length === 0 ? 'no recording was accepted' : `recordings ${accepted.map((event) => `#${event.recording}`).join(' and ')} were accepted`);
+    return row;
+  }
+  used.add(accepted[0]);
+  const id = accepted[0].recording;
+  const at = events.indexOf(accepted[0]);
+  Object.assign(row, { recording: id, accepted: accepted[0].time });
+  // Numbers begin again with every start of the plugin, also in one process.
+  const again = events.findIndex((event, index) => index > at && event.kind === 'accepted' && event.pid === pid && event.recording === id);
+  const later = events.slice(at, again < 0 ? events.length : again).filter((event) => event.pid === pid);
+  const own = (kind) => later.filter((event) => event.kind === kind && event.recording === id);
+
+  row.started = one(own('started'), 'the start of the recorder')?.time ?? null;
+  row.confirmed = one(own('confirmed'), 'the Start event')?.time ?? null;
+  // Logged on another thread than the start of the recorder: either may be first.
+  const created = one(within.slice(within.indexOf(accepted[0])).filter((event) => event.kind === 'created'), 'the creation of the video encoder');
+  const finalized = own('finalized');
+  if (finalized.length > 1) {
+    one(finalized, 'the Finalize event');
+  } else if (finalized.length === 1) {
+    used.add(finalized[0]);
+    Object.assign(row, { finalized: finalized[0].time, error: finalized[0].error });
+  }
+  let releasable = [];
+  if (created) {
+    Object.assign(row, { encoder: created.encoder, created: created.time });
+    // The identity is a hash of the object: once the object is gone another may get the same one.
+    const since = events.indexOf(created);
+    const reused = events.findIndex((event, index) => index > since && event.kind === 'created' && event.pid === pid && event.encoder === created.encoder);
+    releasable = events
+      .slice(since, reused < 0 ? events.length : reused)
+      .filter((event) => event.kind === 'releasable' && event.pid === pid && event.encoder === created.encoder);
+    if (releasable.length > 1) {
+      one(releasable, 'the line that the encoder can be released');
+    } else if (releasable.length === 1) {
+      used.add(releasable[0]);
+      Object.assign(row, { releasable: releasable[0].time, releasableAfterMs: finalized.length === 1 ? elapsed(finalized[0], releasable[0]) : null });
+    }
+  }
+  if (problems.length === 0) {
+    row.state = finalized.length === 0 ? 'never finalised' : releasable.length === 0 ? 'no release seen' : 'release seen';
+  }
+  return row;
+}
+
+/**
+ * Every recording of a log, whoever made it, each from where it was accepted to where the next one
+ * of its process was. For a run as a whole and for logs of earlier runs; a case that knows what it
+ * asked for uses caseRecorders().
+ *
+ * @returns {{ rows: Array<object>, unmatched: Array<object> }} `rows` as in caseRecorders(); `unmatched`
+ *   holds every event that belongs to none of them
+ */
+export function recorderLedger(lines) {
+  const events = recorderEvents(lines);
+  const used = new Set();
+  const accepted = events.map((event, index) => ({ event, index })).filter(({ event }) => event.kind === 'accepted');
+  const rows = accepted.map(({ event, index }) => {
+    const next = accepted.find((other) => other.index > index && other.event.pid === event.pid);
+    return followRecording(events, { pid: event.pid, from: index, to: next ? next.index : events.length, recording: event.recording }, used);
   });
-  return { released: releases.length - missing.length, missing };
+  // A recording that was turned down before a recorder existed has no recorder to follow.
+  rows.forEach((row) => {
+    if (row.started === null && row.created === null && row.confirmed === null && row.finalized === null) {
+      Object.assign(row, { state: 'no recorder', problems: [] });
+    }
+  });
+  return { rows, unmatched: events.filter((event) => event.kind !== 'mark' && !used.has(event)).map(withoutMs) };
+}
+
+/** Numbers as they are said: "1", "2 to 12", "1, 3, 5 to 7". */
+const spans = (numbers) => {
+  const parts = [];
+  for (const number of numbers) {
+    const last = parts.at(-1);
+    if (last && last[1] === number - 1) {
+      last[1] = number;
+    } else {
+      parts.push([number, number]);
+    }
+  }
+  return parts.map(([from, to]) => (from === to ? `${from}` : to === from + 1 ? `${from}, ${to}` : `${from} to ${to}`)).join(', ');
+};
+
+/** A mark without its number: what all marks of one run begin with. */
+const runOf = (mark) => String(mark).replace(/\d+$/, '');
+
+/**
+ * The recorders of one case, held against the recordings the case asked for. There is one row for
+ * each attempt, in the order they were made, whatever the log says: an attempt the log knows
+ * nothing about is a row with nothing in it, and is never filled with a recording of another case,
+ * another process or another attempt.
+ *
+ * An attempt is known by the mark that was written to the log right before it. Each attempt has a
+ * mark of its own and the log has it exactly once, in the order of the attempts. A mark that is
+ * missing, there twice or shared by two attempts leaves every stretch of the log unknown: the last
+ * of two is not taken for the right one. A mark of another run among the attempts is named as
+ * well. All attempts are of one process, the one of the first: a case whose process was replaced is
+ * not one series, however complete each recording is in the process it was made in.
+ *
+ * A row is "release seen" when the log has each of these once: that a recording was accepted in
+ * the stretch of the attempt, the start of its recorder, the Start event, the encoder that was
+ * created for it, its Finalize, and that this encoder "can be released". Without only the last it
+ * is "no release seen" (finding P4 of stage 3C is about such recordings), without a Finalize
+ * "never finalised", and with anything else missing, or with anything there twice, "incomplete".
+ *
+ * That an encoder can be released is what CameraX says when it is about to let go of it. It is not
+ * said by the native encoder, and proves nothing about what stays in the process.
+ *
+ * @param {string[]} lines the log, oldest first; from before the case, if there is any
+ * @param {Array<{ mark: string, pid: string|null }>} attempts for each attempt, in order, the mark that was written to
+ *   the log right before it, and the process it was made in
+ * @returns {{ complete: boolean, problems: string[], markProblems: string[], processProblems: string[], attemptProblems: string[],
+ *   rows: Array<object>, unmatched: Array<object>, earlier: Array<object> }}
+ *   `complete` when the marks and the process are as above, every row is "release seen" or "no release seen" and no event
+ *   of the case is left over; `problems` is everything that is not so, and the three lists after it are the same by kind;
+ *   `unmatched` the events since the first mark that belong to no attempt; `earlier` those since then that belong to a
+ *   recorder from before it
+ */
+export function caseRecorders(lines, attempts) {
+  const events = recorderEvents(lines);
+  const used = new Set();
+  // Where the log has the mark of each attempt: every place, not the last one.
+  const found = attempts.map(({ mark }) => events.flatMap((event, index) => (event.kind === 'mark' && event.mark === mark ? [index] : [])));
+  const markProblems = [];
+  attempts.forEach(({ mark }, index) => {
+    const first = attempts.findIndex((other) => other.mark === mark);
+    if (first < index) {
+      markProblems.push(`attempts ${first + 1} and ${index + 1} have the same mark`);
+    } else if (found[index].length !== 1) {
+      markProblems.push(found[index].length === 0 ? `the mark of attempt ${index + 1} is not in the log` : `the mark of attempt ${index + 1} is in the log ${found[index].length} times`);
+    }
+  });
+  const marks = found.map((at) => at.at(-1) ?? -1);
+  if (markProblems.length === 0 && !marks.every((at, index) => index === 0 || at > marks[index - 1])) {
+    markProblems.push('the marks are not in the log in the order of the attempts');
+  }
+  const stretchesKnown = markProblems.length === 0;
+  if (!stretchesKnown) {
+    markProblems.unshift('the marks of the attempts are not all in the log once, in their order: what was logged between them cannot be told apart');
+  } else if (marks.length > 0) {
+    const own = new Set(attempts.map(({ mark }) => runOf(mark)));
+    const foreign = events.slice(marks[0]).filter((event) => event.kind === 'mark' && !own.has(runOf(event.mark)));
+    if (foreign.length > 0) {
+      markProblems.push(`${foreign.length} mark(s) of another run are in the log among the attempts (${foreign[0].mark}${foreign.length > 1 ? ', …' : ''})`);
+    }
+  }
+  // One process, from the first attempt on.
+  const processProblems = [];
+  const unknown = attempts.flatMap(({ pid }, index) => (pid ? [] : [index + 1]));
+  if (unknown.length > 0) {
+    processProblems.push(`the process of attempt ${spans(unknown)} is not known`);
+  }
+  const byProcess = new Map();
+  attempts.forEach(({ pid }, index) => pid && byProcess.set(pid, [...(byProcess.get(pid) ?? []), index + 1]));
+  if (byProcess.size > 1) {
+    processProblems.push(`the attempts were made in ${byProcess.size} processes and are not one series: ${[...byProcess].map(([pid, numbers]) => `${pid} (attempt ${spans(numbers)})`).join(', ')}`);
+  }
+  const rows = attempts.map(({ pid }, index) => {
+    const row = stretchesKnown
+      ? followRecording(events, { pid, from: marks[index], to: index + 1 < marks.length ? marks[index + 1] : events.length }, used)
+      : { pid, recording: null, encoder: null, accepted: null, created: null, started: null, confirmed: null, finalized: null, error: null, releasable: null, releasableAfterMs: null, state: 'incomplete', problems: ['its stretch of the log is not known'] };
+    return { attempt: index + 1, ...row };
+  });
+  const from = stretchesKnown && marks.length > 0 ? marks[0] : 0;
+  const before = events.slice(0, from);
+  const left = events.slice(from).filter((event) => event.kind !== 'mark' && !used.has(event));
+  // The end of something that began before the case is known by what began it.
+  const isEarlier = (event) =>
+    (event.kind === 'releasable' && before.some((other) => other.kind === 'created' && other.pid === event.pid && other.encoder === event.encoder)) ||
+    (event.kind === 'finalized' &&
+      before.some((other) => other.kind === 'accepted' && other.pid === event.pid && other.recording === event.recording) &&
+      !rows.some((row) => row.pid === event.pid && row.recording === event.recording));
+  const earlier = left.filter(isEarlier);
+  const unmatched = left.filter((event) => !isEarlier(event));
+  const attemptProblems = [];
+  if (unmatched.length > 0) {
+    attemptProblems.push(`${unmatched.length} event(s) since the first attempt belong to none of the attempts`);
+  }
+  for (const row of rows.filter((each) => each.problems.length > 0)) {
+    attemptProblems.push(`attempt ${row.attempt}${row.recording === null ? '' : ` (recording #${row.recording})`}: ${row.problems.join('; ')}`);
+  }
+  for (const row of rows.filter((each) => each.state === 'never finalised')) {
+    attemptProblems.push(`attempt ${row.attempt} (recording #${row.recording}): no Finalize`);
+  }
+  const problems = [...markProblems, ...processProblems, ...attemptProblems];
+  return {
+    complete: problems.length === 0,
+    problems,
+    markProblems,
+    processProblems,
+    attemptProblems,
+    rows,
+    unmatched: unmatched.map(withoutMs),
+    earlier: earlier.map(withoutMs),
+  };
+}
+
+/**
+ * Tells a recorder that was not seen to be released from one that was kept. A missing line is a
+ * missing observation and no more. For each attempt without the release line three differences are
+ * measured, each between two snapshots of the series:
+ *
+ *  - `atThatRecording`: from the snapshot before the attempt to the next one of the series (the one
+ *    before the following attempt; the end for the last attempt) - what came with this recording;
+ *  - `raw`, `adjusted`: from the snapshot before the attempt to the end - what the process holds
+ *    more at the end, which may have come with any recording since;
+ *  - `lowestSince`: the least the process held above the level before the attempt in any later
+ *    snapshot - whether what came stayed.
+ *
+ * That something was kept is said only when all of this holds: the evidence of the whole case is
+ * complete; this recording has everything but its release line; every snapshot involved is
+ * complete and of the process of the recording; at that recording the process gained at least two
+ * threads and ten descriptors, without those rawGrowth() counts by name; and it held at least that
+ * much above the level before the recording in every later snapshot. Growth that is first seen
+ * later is not put down to this recording. "Kept" says that the growth came with the recording and
+ * stayed for as long as was measured; it does not say whose the threads and descriptors are.
+ *
+ * @param {ReturnType<typeof caseRecorders>} recorders
+ * @param {Array<object|null>} before the snapshots of the process taken before each attempt, in the same order
+ * @param {object|null} end the snapshot after the last one
+ * @param {{ complete?: boolean }} [whole] whether the rest of the case's evidence is complete (the series of snapshots, the
+ *   process, the number of attempts); where it is not, nothing is called kept
+ * @returns {{ pass: boolean, evidence: 'complete'|'incomplete', attempts: number, seen: number, missing: Array<object> }}
+ *   `pass` when the evidence is complete and every attempt has its release. Each entry of `missing` has its `state` - "kept"
+ *   as above, else the state of its row; `rowEvidence` - "complete" when only the release line is missing (a missing release
+ *   in otherwise complete data), "incomplete" when the log knows too little about the recording itself (missing evidence);
+ *   `retention` - "kept", "not measured" (judged, and the measurements do not show it) or "not judged", with `notJudged`
+ *   saying why; and the three measured differences
+ */
+export function judgeReleases(recorders, before, end, { complete = true } = {}) {
+  const whole = complete && recorders.complete;
+  const enough = (growth) => growth !== null && growth.threads >= 2 && growth.fileDescriptors >= 10;
+  const between = (first, second, pid) => {
+    const notComparable = incomparable(first, second);
+    if (first?.pid && first.pid !== pid) {
+      notComparable.push(`the recording was made in process ${pid}`);
+    }
+    const raw = rawGrowth(first, second);
+    return { raw, adjusted: notComparable.length === 0 ? adjustedGrowth(raw) : null, notComparable };
+  };
+  const missing = recorders.rows
+    .filter((row) => row.state !== 'release seen')
+    .map((row) => {
+      const first = before[row.attempt - 1] ?? null;
+      const toEnd = between(first, end, row.pid);
+      const step = between(first, row.attempt < recorders.rows.length ? before[row.attempt] ?? null : end, row.pid);
+      const later = [...before.slice(row.attempt, recorders.rows.length), end].map((state) => between(first, state, row.pid).adjusted);
+      const lowestSince = later.some((each) => each === null)
+        ? null
+        : { threads: Math.min(...later.map((each) => each.threads)), fileDescriptors: Math.min(...later.map((each) => each.fileDescriptors)) };
+      const rowEvidence = row.state === 'no release seen' ? 'complete' : 'incomplete';
+      const notJudged = [];
+      if (!whole) {
+        notJudged.push('the evidence of the case is incomplete');
+      }
+      if (rowEvidence === 'incomplete') {
+        notJudged.push('the log knows too little about this recording');
+      }
+      if (toEnd.adjusted === null || step.adjusted === null || lowestSince === null) {
+        notJudged.push('the snapshots before and after it cannot all be compared');
+      }
+      // The least it held above the level before the recording in every later snapshot: the next one, which shows what
+      // came with this recording, and the last one are among them.
+      const kept = notJudged.length === 0 && enough(lowestSince);
+      return {
+        attempt: row.attempt,
+        recording: row.recording,
+        encoder: row.encoder,
+        finalized: row.finalized,
+        state: kept ? 'kept' : row.state,
+        rowEvidence,
+        retention: notJudged.length > 0 ? 'not judged' : kept ? 'kept' : 'not measured',
+        notJudged,
+        problems: row.problems,
+        raw: toEnd.raw,
+        adjusted: toEnd.adjusted,
+        notComparable: toEnd.notComparable,
+        atThatRecording: step,
+        lowestSince,
+      };
+    });
+  return {
+    pass: whole && recorders.rows.length > 0 && missing.length === 0,
+    evidence: whole ? 'complete' : 'incomplete',
+    attempts: recorders.rows.length,
+    seen: recorders.rows.length - missing.length,
+    missing,
+  };
+}
+
+/** REC-E09: how many recordings a cycle case makes in a row, and how many of them are its warm-up. */
+export const CYCLES = Object.freeze({ attempts: 12, warmUp: 2 });
+
+/** On which emulator images the platform's encoder was seen to leave what P1 describes; on any other it is a failure like any growth. */
+export const P1_SEEN_ON_API = Object.freeze([32, 34, 36]);
+
+/** A measured difference in words. A count that could not be read is said to be that, and is never a number. */
+export function describeGrowth(raw) {
+  const said = (value) => (Number.isInteger(value) ? String(value) : 'not read');
+  return `threads ${said(raw.threads)} (named like encoder nodes ${said(raw.codecThreads)}), descriptors ${said(raw.fileDescriptors)}, mapped message queues ${said(raw.messageQueueRegions)}, camera clients ${said(raw.cameraClients)}`;
+}
+
+/**
+ * The recordings of a cycle case, made and measured in the order the case is judged by: a snapshot
+ * of the process before each attempt, a mark of its own in the device log right before it, the
+ * recording, and a snapshot at the end. The snapshot after the warm-up is the one before the first
+ * recording that counts. Nothing is judged here, and nothing is left out: a snapshot that could not
+ * be read is in the series as it was read.
+ *
+ * @param {object} device
+ * @param {() => object} device.snapshot what the process holds now (readProcess())
+ * @param {() => string} device.mark writes a mark of its own to the device log and returns it
+ * @param {(cycle: number, mark: string) => Promise<object>} device.record makes one recording; what it returns is the row of that cycle
+ * @param {() => string[]} device.log the device log about recorders, oldest first
+ * @param {(ms: number) => Promise<void>} device.sleep
+ * @returns {Promise<{ rows: object[], attempts: Array<{ mark: string, pid: string|null }>, beforeEach: Array<object|null>, warm: object|null, end: object|null, lines: string[] }>}
+ */
+export async function collectRecordingCycles({ snapshot, mark, record, log, sleep }) {
+  const rows = [];
+  const attempts = [];
+  // What the process holds before each recording: the first is the baseline of the case, the one
+  // after the warm-up is where the counting begins, and what comes with a recording is seen in the next.
+  const beforeEach = [];
+  let warm = null;
+  for (let cycle = 1; cycle <= CYCLES.attempts; cycle++) {
+    const before = cycle === CYCLES.warmUp + 1 ? warm : await snapshot();
+    beforeEach.push(before);
+    const written = await mark();
+    attempts.push({ mark: written, pid: before?.pid ?? null });
+    rows.push({ cycle, ...(await record(cycle, written)) });
+    if (cycle === CYCLES.warmUp) {
+      await sleep(1500);
+      warm = await snapshot();
+    }
+  }
+  // The last recorder is given time to be released before anything is counted; it is not waited for without a bound.
+  const unreleased = () => caseRecorders(log(), attempts).rows.some((row) => row.releasable === null);
+  for (let waited = 0; waited < 6000 && unreleased(); waited += 500) {
+    await sleep(500);
+  }
+  await sleep(1500);
+  const end = await snapshot();
+  return { rows, attempts, beforeEach, warm, end, lines: log() };
+}
+
+/**
+ * REC-E09, the whole of its decision: whether there is enough to judge twelve recordings in a row
+ * by, what they left in the process, and whether each recorder was seen to be released. The
+ * runner reports exactly what this returns (reportRecordingCycles()), and the tests hold the same.
+ *
+ * The evidence is complete when all of this is so: the case made the twelve attempts it intends;
+ * each has a mark of its own that the log holds exactly once, in their order, and no mark of
+ * another run lies among them; all attempts and the snapshot at the end are of one process; each
+ * recording is in the log once from the accepted call to its Finalize, with an encoder of its own,
+ * and nothing else about a recorder was logged meanwhile; and every snapshot of the series - the
+ * one before each attempt and the one at the end - was read in full. A release line that is
+ * missing in otherwise complete data is not missing evidence: it fails `recorders-released`
+ * (finding P4) and leaves the evidence complete.
+ *
+ * On incomplete evidence the check `evidence` fails and says what is missing, by kind; none of the
+ * three checks that depend on it passes; growth is of no kind, so that no known difference (P1) is
+ * named; and no recording is called kept. What was measured is reported all the same: the raw
+ * differences, the rows, the events that belong to no attempt.
+ *
+ * @param {{ lines: string[], attempts: Array<{ mark: string, pid: string|null }>, beforeEach: Array<object|null>, end: object|null }} observed
+ *   what collectRecordingCycles() returned
+ * @param {{ caseId?: string, sdk?: number|null, verifiedEmulator?: boolean }} [where] the API level of the device, and whether the
+ *   run verified it to be an emulator: P1 is named only on the images it was seen on
+ * @returns {{ complete: boolean, missingEvidence: Record<string, string[]>, recorders: object, growth: object, release: object,
+ *   early: Record<string, number|null>, p1: boolean, checks: Array<{ id: string, title: string, pass: boolean, actual: object }>,
+ *   changed: Array<{ id: string, decision: string }>, notes: string[] }}
+ */
+export function judgeRecordingCycles({ lines, attempts, beforeEach, end }, { caseId = 'recording-cycles', sdk = null, verifiedEmulator = false } = {}) {
+  const { attempts: intended, warmUp } = CYCLES;
+  const counted = intended - warmUp;
+  const warm = beforeEach[warmUp] ?? null;
+  const recorders = caseRecorders(lines, attempts);
+  const series = Array.from({ length: Math.max(intended, attempts.length, beforeEach.length) }, (_, index) => ({
+    name: `the snapshot before attempt ${index + 1}${index === warmUp ? ' (after the warm-up)' : ''}`,
+    state: beforeEach[index] ?? null,
+    pid: attempts[index]?.pid ?? null,
+  }));
+  const snapshotProblems = [...series, { name: 'the snapshot at the end', state: end ?? null }].flatMap(({ name, state }) => lacking(state).map((problem) => `${name} ${problem}`));
+  const first = attempts[0]?.pid ?? null;
+  const processProblems = [
+    ...recorders.processProblems,
+    ...series.flatMap(({ name, state, pid }) => (state?.pid && pid && state.pid !== pid ? [`${name} is of process ${state.pid}, the attempt is said to be made in ${pid}`] : [])),
+    ...(end?.pid && first && end.pid !== first ? [`the snapshot at the end is of process ${end.pid}, the first attempt was made in ${first}`] : []),
+  ];
+  const missingEvidence = {
+    attempts: attempts.length === intended ? [] : [`${attempts.length} attempts were made, the case intends ${intended}`],
+    marks: recorders.markProblems,
+    process: processProblems,
+    recorders: recorders.attemptProblems,
+    snapshots: snapshotProblems,
+  };
+  const otherwise = Object.values(missingEvidence).flat();
+  const made = recorders.rows.slice(warmUp).filter((row) => row.confirmed !== null && row.finalized !== null).length;
+  const between = judgeResourceGrowth(warm, end, counted, made);
+  const growth = otherwise.length === 0 ? between : judgeResourceGrowth(warm, end, counted, made, ['the rest of the evidence of the case is incomplete']);
+  const complete = growth.evidence === 'complete';
+  const release = judgeReleases(recorders, beforeEach, end, { complete });
+  const p1 = complete && growth.encoder.kind === 'one-for-each-recording' && verifiedEmulator === true && P1_SEEN_ON_API.includes(sdk);
+  const checks = [
+    {
+      id: 'evidence',
+      title:
+        'The evidence for the three checks below is complete: the twelve attempts the case intends were made, each behind a mark of its own that the device log holds exactly once; all of them, and the snapshot at the end, in one process; each recording is in the log once, from the accepted call to the Finalize event, with an encoder of its own; nothing else about a recorder was logged meanwhile; and every snapshot of the series - before each attempt and at the end - could be read in full. Where it is not, none of the three passes, no known difference (P1) is named and no recording is called kept',
+      pass: complete,
+      actual: {
+        attempts: recorders.rows.length,
+        intended,
+        marks: missingEvidence.marks,
+        process: missingEvidence.process,
+        recorders: missingEvidence.recorders,
+        snapshots: missingEvidence.snapshots,
+        resources: between.incomplete,
+        unmatched: recorders.unmatched,
+        ofEarlierRecorders: recorders.earlier,
+      },
+    },
+    {
+      id: 'no-growth',
+      title:
+        "After the ten recordings the process holds no more threads than after the warm-up (4 allowed for pools that come and go), without those named like the platform's encoder nodes, which the next check counts, and like the system's binder pool, which is reported and stays a pool; fewer than one more file descriptor for each recording (at most 8), without the kinds the next check counts; no more shared memory under other names (4 mappings allowed); and as many camera clients as before. Not judged, and not passed, on incomplete evidence",
+      pass: growth.rest.pass,
+      actual: { evidence: growth.evidence, measured: growth.raw, withoutTheNamed: growth.rest, afterWarmUp: warm, afterTen: end },
+    },
+    {
+      id: 'encoder-threads',
+      title:
+        "Nothing named like the platform's encoder stays in the process: no thread named like an encoder node (C2OMXNode, C2NodeImpl), no sync_file descriptor, no shared memory of a message queue and no pipe to the emulator's host for a recording that has ended (what comes and goes: 4 descriptors of a kind, 12 mappings). Not judged, and not passed, on incomplete evidence",
+      pass: growth.encoder.kind === 'none',
+      actual: { evidence: growth.evidence, ...growth.encoder },
+    },
+    {
+      id: 'recorders-released',
+      title:
+        'CameraX logged for each of the twelve recordings that its video encoder can be released - which it says before it lets go of it, and which proves nothing about what the native encoder leaves. A recording without that line fails this check and is listed with what was measured: at that recording (from the snapshot before it to the next one) and from before it to the end. It is called "kept" only when the evidence of the whole case is complete, the process gained at least two threads and ten descriptors at that recording, and held that much above the level before it in every later snapshot; a recording the log knows too little about is listed as that, which is missing evidence and not a missing release',
+      pass: release.pass,
+      actual: {
+        ...release,
+        releaseNotSeen: release.missing.filter((entry) => entry.rowEvidence === 'complete').map((entry) => entry.attempt),
+        evidenceMissing: release.missing.filter((entry) => entry.rowEvidence !== 'complete').map((entry) => entry.attempt),
+        recorders: recorders.rows,
+      },
+    },
+  ];
+  const notes = [];
+  if (!complete) {
+    notes.push(
+      `the evidence is INCOMPLETE and shows neither that recorders were released nor that they were kept; growth is not judged and no known difference is named: ${[...otherwise, ...between.incomplete].join('; ')}`,
+    );
+  }
+  const unseen = release.missing.filter((entry) => entry.rowEvidence === 'complete');
+  if (unseen.length > 0) {
+    // Finding P4 of stage 3C, whose cause is open: a failure, and not a known difference.
+    const number = (value) => (Number.isInteger(value) ? value : 'not read');
+    const measured = ({ raw, adjusted, notComparable }) =>
+      `${number(raw.threads)} threads and ${number(raw.fileDescriptors)} descriptors${adjusted ? `, without the named ones ${adjusted.threads} and ${adjusted.fileDescriptors}` : `, not comparable: ${notComparable.join(', ')}`}`;
+    const retention = (entry) => (entry.retention === 'kept' ? 'kept' : entry.retention === 'not measured' ? 'not measured as kept' : `retention not judged: ${entry.notJudged.join(', ')}`);
+    notes.push(
+      `P4: no release was seen for ${unseen
+        .map((entry) => `recording #${entry.recording} (finalised ${entry.finalized}; ${retention(entry)}; measured at that recording: ${measured(entry.atThatRecording)}; from before it to the end: ${measured(entry)})`)
+        .join(', ')}`,
+    );
+  }
+  if (p1) {
+    // Known, and seen without the plugin: reported under its own name, never as passed.
+    notes.push(
+      `P1: ${growth.encoder.threads} thread(s) named like an encoder node, ${growth.encoder.syncFiles} sync_file descriptor(s), ${growth.encoder.sharedMemoryDescriptors} descriptor(s) of shared memory (${growth.encoder.messageQueueRegions} more mappings named MessageQueue) and ${growth.encoder.hostPipes} pipe(s) to the emulator's host stayed after ten recordings: one such thread for each recording, and no more of the rest than that accounts for. A bare MediaCodec encoder that is reset, configured again with its persistent input surface and released without another start leaves the same on this Android image, without a camera (CodecThreadProbe in the stage 3C evidence), and that is what CameraX's recorder does with its encoder when a recording has ended. The names say what the threads are called, not whose they are. What else grew is judged in ${caseId}/no-growth`,
+    );
+  }
+  return {
+    complete,
+    missingEvidence: { ...missingEvidence, resources: between.incomplete },
+    recorders,
+    growth,
+    release,
+    early: rawGrowth(beforeEach[0] ?? null, warm),
+    p1,
+    checks,
+    changed: p1 ? [{ id: 'encoder-threads', decision: 'P1' }] : [],
+    notes,
+  };
+}
+
+/**
+ * Reports a cycle case's evidence checks, its known difference and its notes: what
+ * judgeRecordingCycles() decided, and nothing of the caller's own.
+ *
+ * @param {{ id: string, check: (check: object) => void, note: (text: string) => void }} t the case
+ * @param {object} observed what collectRecordingCycles() returned
+ * @param {{ sdk: number|null, verifiedEmulator: boolean, markChanged: (id: string, decision: string) => void }} where
+ * @returns {ReturnType<typeof judgeRecordingCycles>}
+ */
+export function reportRecordingCycles(t, observed, { markChanged, ...where }) {
+  const verdict = judgeRecordingCycles(observed, { caseId: t.id, ...where });
+  verdict.checks.forEach((check) => t.check(check));
+  verdict.changed.forEach(({ id, decision }) => markChanged(`${t.id}/${id}`, decision));
+  verdict.notes.forEach((note) => t.note(note));
+  return verdict;
 }

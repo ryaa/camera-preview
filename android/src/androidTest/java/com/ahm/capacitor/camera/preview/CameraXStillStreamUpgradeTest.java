@@ -1279,6 +1279,306 @@ public class CameraXStillStreamUpgradeTest {
         );
     }
 
+    // ------------------------------------------------------------------ framing across shapes (measured)
+
+    /** The still sizes of a camera that stand in for those of a phone in {@link #upg15_framing_whatALargerStillStreamOfAnotherShapeDoesToTheView}. */
+    private static final class StandIns {
+
+        /** The 16:9 size, as 3840x2160. */
+        int[] wide;
+        /** A 4:3 size with more pixels, as 4000x3000. */
+        int[] four;
+        /** The 4:3 size a session starts on, too small for the request. */
+        int[] start;
+        /** A 4:3 size that serves the request with fewer pixels than the 16:9 size, as 3264x2448; null when there is none. */
+        int[] smaller;
+    }
+
+    private static boolean ofShape(int[] size, int across, int down) {
+        return (long) size[0] * down == (long) size[1] * across;
+    }
+
+    private static long pixels(int[] size) {
+        return (long) size[0] * size[1];
+    }
+
+    private static StandIns standIns(List<int[]> offered) {
+        StandIns best = null;
+        for (int[] wide : offered) {
+            if (!ofShape(wide, 16, 9) || (best != null && pixels(wide) < pixels(best.wide))) {
+                continue;
+            }
+            StandIns found = new StandIns();
+            found.wide = wide;
+            for (int[] size : offered) {
+                if (!ofShape(size, 4, 3)) {
+                    continue;
+                }
+                if (pixels(size) > pixels(wide)) {
+                    found.four = found.four == null || pixels(size) < pixels(found.four) ? size : found.four;
+                } else if (size[1] * 27L >= wide[1] * 25L) {
+                    found.smaller = found.smaller == null || pixels(size) < pixels(found.smaller) ? size : found.smaller;
+                } else if (size[1] * 6L < wide[1] * 5L) {
+                    found.start = found.start == null || pixels(size) > pixels(found.start) ? size : found.start;
+                }
+            }
+            if (found.four != null && found.start != null) {
+                best = found;
+            }
+        }
+        return best;
+    }
+
+    /** Which part of {@code before} looks like {@code after}: a size, a place, and how well it fits. */
+    private static String partThatFits(Bitmap before, Bitmap after) {
+        int[] wanted = SessionRig.signature(after, 12, 9);
+        String best = "";
+        double difference = Double.MAX_VALUE;
+        String[] places = { "first edge", "middle", "last edge" };
+        for (int percent = 100; percent >= 50; percent -= 5) {
+            int width = Math.max(12, (before.getWidth() * percent) / 100);
+            int height = Math.max(12, (before.getHeight() * percent) / 100);
+            for (int across = 0; across < 3; across++) {
+                for (int down = 0; down < 3; down++) {
+                    Bitmap cut = Bitmap.createBitmap(
+                        before,
+                        ((before.getWidth() - width) * across) / 2,
+                        ((before.getHeight() - height) * down) / 2,
+                        width,
+                        height
+                    );
+                    double found = SessionRig.difference(wanted, SessionRig.signature(cut, 12, 9));
+                    // The first of equals: the whole picture before any part of it.
+                    if (found < difference - 0.05) {
+                        difference = found;
+                        best = percent == 100 ? "all of it" : percent + "% (across: " + places[across] + ", down: " + places[down] + ")";
+                    }
+                }
+            }
+        }
+        return best + " fits " + tenth(difference);
+    }
+
+    private static double tenth(double value) {
+        return Math.round(value * 10.0) / 10.0;
+    }
+
+    private static double difference(Bitmap first, Bitmap second) {
+        return SessionRig.difference(SessionRig.signature(first, 12, 9), SessionRig.signature(second, 12, 9));
+    }
+
+    /** The visible part of the preview stream, in thousandths of the stream's width and height. */
+    private static int[] seenOfThePreviewStream(Snapshot snapshot) {
+        return new int[] {
+            Math.round((1000f * snapshot.previewCrop.width()) / snapshot.previewResolution.getWidth()),
+            Math.round((1000f * snapshot.previewCrop.height()) / snapshot.previewResolution.getHeight())
+        };
+    }
+
+    /**
+     * One session on {@code offered}, one request that needs a larger stream, and what the preview,
+     * the picture and the next picture without dimensions show before and after.
+     *
+     * @param keepsTheView whether the view has to stay as it is; when false, what happens is only reported
+     */
+    private void measureFraming(
+        String label,
+        boolean front,
+        PreviewGeometry.Request rectangle,
+        final List<int[]> offered,
+        int[] request,
+        int[] expected,
+        boolean keepsTheView
+    ) throws Exception {
+        rig.smallestStillStreamByDefault = true;
+        rig.stillSizes = (all) -> new ArrayList<>(offered);
+        rig.startAndAwaitReady(SessionRig.config(front, rectangle, false, false));
+        Snapshot before = rig.snapshot();
+        Bitmap previewAtFirst = rig.previewBitmap();
+        Picture defaultBefore = picture(StillCaptureOptions.of(null, null, null));
+        Bitmap previewBefore = rig.previewBitmap();
+        List<int[]> order = StillStreamSelection.order(
+            before.stillSizesOnOffer,
+            before.captureRotationDegrees,
+            before.rectangleWidth,
+            before.rectangleHeight,
+            request[0],
+            request[1]
+        );
+
+        Picture large = picture(StillCaptureOptions.of(null, request[0], request[1]));
+        Snapshot after = rig.snapshot();
+        Bitmap previewAfter = rig.previewBitmap();
+        Picture defaultAfter = picture(StillCaptureOptions.of(null, null, null));
+        Picture repeat = picture(StillCaptureOptions.of(null, null, null));
+        Bitmap previewAtLast = rig.previewBitmap();
+        rig.stop();
+        rig.stillSizes = null;
+        rig.smallestStillStreamByDefault = false;
+
+        int[] seenBefore = seenOfThePreviewStream(before);
+        int[] seenAfter = seenOfThePreviewStream(after);
+        boolean samePreviewStream = before.previewResolution.equals(after.previewResolution);
+        boolean sameView = samePreviewStream && Math.abs(seenBefore[0] - seenAfter[0]) <= 5 && Math.abs(seenBefore[1] - seenAfter[1]) <= 5;
+        Bitmap shownBefore = SessionRig.displayed(defaultBefore);
+        Bitmap shownLarge = SessionRig.displayed(large);
+        Bitmap shownAfter = SessionRig.displayed(defaultAfter);
+        // Pictures say something about framing only when the scene itself stands still, for as long as
+        // the comparison takes: the preview before the rebind over one capture, and after it over two.
+        // Some emulated cameras show a moving scene; for them the crops are what is compared.
+        boolean comparable =
+            difference(previewAtFirst, previewBefore) < 0.5 &&
+            difference(previewAfter, previewAtLast) < 0.5 &&
+            difference(shownAfter, SessionRig.displayed(repeat)) < 1.5 &&
+            difference(shownLarge, CameraXSampleTest.mirrored(shownLarge)) > 16.0;
+        double previewMoved = difference(previewBefore, previewAfter);
+        Log.i(
+            LOG_TAG,
+            "FRAMING " +
+                label +
+                " lens=" +
+                (front ? "front" : "rear") +
+                " R=" +
+                before.rectangleWidth +
+                "x" +
+                before.rectangleHeight +
+                " request " +
+                request[0] +
+                "x" +
+                request[1] +
+                " | candidate order " +
+                describe(order) +
+                " | bound still " +
+                before.captureResolution +
+                " crop " +
+                before.captureCrop +
+                " -> " +
+                after.captureResolution +
+                " crop " +
+                after.captureCrop +
+                " | bound preview " +
+                before.previewResolution +
+                " crop " +
+                before.previewCrop +
+                " -> " +
+                after.previewResolution +
+                " crop " +
+                after.previewCrop +
+                " | seen of the preview stream, per mille " +
+                seenBefore[0] +
+                "x" +
+                seenBefore[1] +
+                " -> " +
+                seenAfter[0] +
+                "x" +
+                seenAfter[1] +
+                " | view kept: " +
+                sameView +
+                " | pictures " +
+                size(defaultBefore) +
+                ", " +
+                size(large) +
+                ", " +
+                size(defaultAfter) +
+                " | a scene that stands still and is not symmetric: " +
+                comparable +
+                " | difference preview~rebound preview " +
+                tenth(previewMoved) +
+                ", rebound preview~picture " +
+                tenth(difference(previewAfter, shownLarge)) +
+                ", picture~next default " +
+                tenth(difference(shownLarge, shownAfter)) +
+                ", default before~next default " +
+                tenth(difference(shownBefore, shownAfter)) +
+                " | part of the old preview that is the new one: " +
+                partThatFits(previewBefore, previewAfter) +
+                " | part of the old default picture that is the new one: " +
+                partThatFits(shownBefore, shownAfter)
+        );
+
+        assertEquals("the first of the order", expected[0] + "x" + expected[1], order.get(0)[0] + "x" + order.get(0)[1]);
+        assertEquals("one rebind\n" + rig.timeline(), before.generation + 1, after.generation);
+        assertEquals(
+            "the stream that is bound is the first of the order",
+            expected[0] + "x" + expected[1],
+            after.captureResolution.toString()
+        );
+        double wanted = (double) before.rectangleWidth / before.rectangleHeight;
+        assertEquals("the shape of the rectangle", wanted, (double) large.encodedWidth / large.encodedHeight, wanted * 0.02);
+        assertTrue("what was asked for: " + large, large.pixels() > defaultBefore.pixels());
+        if (comparable) {
+            double toNext = difference(shownLarge, shownAfter);
+            assertTrue("the next default picture shows what the picture showed (difference " + toNext + ")", toNext < 8.0);
+        }
+        if (keepsTheView) {
+            assertTrue(label + ": the preview stream shows the same part of the scene", sameView);
+            assertTrue(label + ": and looks the same (difference " + previewMoved + ")", !comparable || previewMoved < 4.0);
+        }
+    }
+
+    /**
+     * Seams: a session starts on the smallest still size, and only the named sizes are on offer.
+     * They are the camera's own and stand in for 4000x3000, 3840x2160 and 3264x2448; the requests
+     * have the same relation to them as 2400x1800 and 2000x2000 to those.
+     *
+     * <p>What a 16:9 still does next to a 4:3 preview is reported, not asserted: the order of the
+     * sizes is under review, and this is the measurement the review needs. What has to keep the
+     * view - a still of the preview's own shape, and a 4:3 still next to a 16:9 preview - is
+     * asserted. How the camera fills its streams is logged with it: a camera that does not take
+     * them from the middle of its sensor shows another region in a still of another shape, which is
+     * that camera's doing.
+     */
+    @Test
+    public void upg15_framing_whatALargerStillStreamOfAnotherShapeDoesToTheView() throws Exception {
+        PreviewGeometry.Request upright = new PreviewGeometry.Request(20, 60, 180, 240, 0);
+        PreviewGeometry.Request square = new PreviewGeometry.Request(20, 60, 200, 200, 0);
+        int[] lenses = rig.lenses();
+        boolean measured = false;
+        for (boolean front : new boolean[] { false, true }) {
+            if (lenses[front ? 1 : 0] == 0) {
+                continue;
+            }
+            Log.i(LOG_TAG, "FRAMING camera: " + measureStreamShapes(front).description);
+            rig.startAndAwaitReady(SessionRig.config(front, upright, false, false));
+            StandIns sizes = standIns(rig.snapshot().stillSizesOnOffer);
+            String all = describe(rig.snapshot().stillSizesOnOffer);
+            rig.stop();
+            if (sizes == null) {
+                Log.i(LOG_TAG, "FRAMING not testable on lens=" + (front ? "front" : "rear") + ": no stand-ins among " + all);
+                continue;
+            }
+            measured = true;
+            int high = sizes.wide[1];
+            int[] fourByThree = { (high * 10) / 9, (high * 5) / 6 };
+            int[] equal = { (high * 25) / 27, (high * 25) / 27 };
+            List<int[]> mixed = java.util.Arrays.asList(sizes.start, sizes.four, sizes.wide);
+            List<int[]> own = java.util.Arrays.asList(sizes.start, sizes.four);
+            measureFraming("16:9 still, 4:3 preview, 3:4 rectangle", front, upright, mixed, fourByThree, sizes.wide, false);
+            measureFraming("control: 4:3 still, 4:3 preview, 3:4 rectangle", front, upright, own, fourByThree, sizes.four, true);
+            measureFraming("16:9 still, 4:3 preview, square rectangle", front, square, mixed, equal, sizes.wide, false);
+            measureFraming("control: 4:3 still, 4:3 preview, square rectangle", front, square, own, equal, sizes.four, true);
+            measureFraming("4:3 still, 16:9 preview, whole parent", front, FULL, own, new int[] { sizes.four[0], high }, sizes.four, true);
+            if (sizes.smaller != null) {
+                List<int[]> four = java.util.Arrays.asList(sizes.start, sizes.four, sizes.wide, sizes.smaller);
+                measureFraming("a smaller 4:3 still is on offer, 3:4 rectangle", front, upright, four, fourByThree, sizes.smaller, true);
+                measureFraming("a smaller 4:3 still is on offer, square rectangle", front, square, four, equal, sizes.smaller, true);
+            } else {
+                Log.i(
+                    LOG_TAG,
+                    "FRAMING not testable on lens=" +
+                        (front ? "front" : "rear") +
+                        ": no 4:3 size serves the request with fewer pixels than " +
+                        sizes.wide[0] +
+                        "x" +
+                        sizes.wide[1] +
+                        " among " +
+                        all
+                );
+            }
+        }
+        assumeTrue("no camera of this device has the still sizes", measured);
+    }
+
     // ------------------------------------------------------------------ helpers
 
     /**

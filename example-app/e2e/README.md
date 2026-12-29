@@ -413,10 +413,11 @@ cannot reach a real one.
 
 ### Video recording
 
-Thirteen cases record with the real plugin calls and judge what came of it (`--only recording` runs
+Seventeen cases record with the real plugin calls and judge what came of it (`--only recording` runs
 the first; the others are `recording-silent`, `recording-limit`, `recording-preview-stop`,
 `recording-home`, `recording-rotation`, `recording-square`, `recording-cycles`,
-`recording-permission`, `recording-permission-overlap`, `recording-lost-file`,
+`recording-cycles-manual-audio`, `recording-cycles-manual-silent`, `recording-cycles-limit-audio`,
+`recording-cycles-limit-silent`, `recording-permission`, `recording-permission-overlap`, `recording-lost-file`,
 `recording-undeclared` and `recording-ui`).
 
 - **A path is not a recording.** The file is pulled from the device and read track by track
@@ -450,25 +451,57 @@ the first; the others are `recording-silent`, `recording-limit`, `recording-prev
   that comparison is measured and reported as skipped there, with the measured offset, instead of
   being passed or failed.
 - **`recording-cycles`** makes two recordings to warm up and ten more, and compares the threads,
-  the open descriptors and the camera clients of the app's process before and after. The plugin's
-  own are judged strictly (`no-growth`): no growing threads, fewer than one descriptor a recording,
-  no camera client left. The platform's video encoder leaves something behind in the process of
-  whoever uses it, on every emulator image this was run on: one encoder thread for each recording
-  (`C2OMXNode`, or `C2NodeImpl` on newer images), its `sync_file` descriptors, the shared memory
-  of its buffer queues and, on some images, an emulator pipe for each thread. `encoder-threads`
-  counts those by kind and reports them separately as a named change (P1), and only when they
-  belong together: at least one such thread and at most one for each recording, and no more of the
-  rest than those threads account for. Descriptors or mapped queues that grow without the threads,
-  or beyond them, fail the check and are named.
-- **`recording-cycles/recorders-released`** follows every recorder of the case through the device
-  log, from the encoder CameraX created to the line that says it can be released, with a snapshot of
-  the process after each recording. It tells three things apart: a recorder whose release was not
-  seen in the log and whose encoder, audio source and buffers are still in the process (fails), one
-  whose release was not seen but that left nothing measurable (fails too, and says so), and one that
-  was never finalised because the process ended. The same count is made over the log of the whole
-  run and noted at its end (`recorders in this run's log: …`), for recordings of every other case. A
-  recorder without a release has been seen now and then on a busy machine (finding P4); it is an
-  open risk, not an accepted difference, and no rule excuses it.
+  the open descriptors and the camera clients of the app's process before and after the ten. The
+  measured differences are reported as they are; what is judged is what is left of them when the
+  threads and descriptors with the names of the platform's encoder are taken out (`no-growth`): no
+  growing threads, fewer than one descriptor a recording, no camera client left. A name says what a
+  thing is called, not whose it is. The platform's video encoder leaves something behind in the
+  process of whoever uses it, on every emulator image this was run on: one encoder thread for each
+  recording (`C2OMXNode`, or `C2NodeImpl` on newer images), its `sync_file` descriptors, the shared
+  memory of its buffer queues and, on some images, an emulator pipe for each thread.
+  `encoder-threads` counts those by kind and reports them separately as a named change (P1), only
+  on complete evidence, only on the API levels it was seen on and only when they belong together:
+  exactly one such thread for each recording, and no more of the rest than those threads account
+  for. Fewer threads than recordings, or descriptors or mapped queues that grow without the threads
+  or beyond them, fail the check and are named. The first two recordings are reported on their
+  own, and the measuring goes on until five seconds after the preview was stopped.
+- **`recording-cycles-manual-audio`, `-manual-silent`, `-limit-audio`, `-limit-silent`** do the same
+  from the first recording of a process that was started for them: stopped by a call or ended by
+  `maxDuration`, with and without audio.
+- **`…/evidence`** says whether there is enough to judge. The expected recordings are the twelve the
+  case asked for: before each the run takes a snapshot of the process and writes a mark into the
+  device log, and the recording is looked for behind its own mark, in the process it was made in, by
+  its number and by the identity of its encoder (`caseRecorders` in `lib/recording.mjs`). The
+  evidence is complete only when all of this is so: twelve attempts were made; each mark is in the
+  log exactly once, in the order of the attempts, and no mark of another run lies among them; all
+  attempts and the snapshot at the end are of one process, the one of the first attempt; each
+  recording is in the log once from the accepted call to its Finalize, with an encoder of its own,
+  and no event about a recorder belongs to nobody; and every snapshot of the series - the one
+  before each attempt and the one at the end - was read in full. A dump that could not be read
+  counts as not read, never as zero. On incomplete evidence the check fails and lists what is
+  missing by kind (`marks`, `process`, `recorders`, `snapshots`, `resources`, the events that were
+  left over); `no-growth`, `encoder-threads` and `recorders-released` do not pass; P1 is not named;
+  and no recording is called `kept`. What was measured is reported all the same.
+- **`…/recorders-released`** holds each of the twelve against the line in which CameraX says that the
+  encoder can be released. That line is written before CameraX lets go of the encoder and proves
+  nothing about what the native encoder leaves. A recording that has everything but this line is a
+  missing release in complete data: it fails the check, leaves the evidence complete, and is listed
+  with three measured differences - at that recording (from the snapshot before it to the next one
+  of the series), from before it to the end, and the least the process held above the level before
+  it in any later snapshot. It is called `kept` only when the evidence of the whole case is
+  complete, the process gained at least two threads and ten descriptors at that recording (without
+  the kinds counted by name), and held that much in every later snapshot; growth that is first seen
+  later is not put down to it, and `kept` does not say whose the threads and descriptors are.
+  Otherwise it is `no release seen`, with `retention` saying whether that was judged. A recording
+  the log knows too little about is `incomplete` or `never finalised`: that is missing evidence,
+  not a missing release, and the two are listed apart (`releaseNotSeen`, `evidenceMissing`). The
+  recorders of the whole run are counted the same way and noted at its end (`recorders in this
+  run's log: …`). A recorder without a release has been seen now and then on a busy machine
+  (finding P4); it is an open risk, not an accepted difference, and no rule excuses it.
+- The series is made and judged by `collectRecordingCycles()`, `judgeRecordingCycles()` and
+  `reportRecordingCycles()` in `lib/recording.mjs`; the runner makes the device calls and reports
+  what they return. `test/recording-log.test.mjs` runs the same three functions with simulated
+  device calls.
 - **`recording-lost-file`** empties a finished recording in the app's cache before it is collected,
   as the system may do to any file there: `stopRecordVideo()` has to reject once instead of
   resolving a path to nothing, and the next recording has to work.

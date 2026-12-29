@@ -49,7 +49,7 @@ import java.util.regex.Pattern;
  *
  * <p><b>Ownership of a file ends exactly once.</b> A job owns the one file it created from the
  * reservation until one of two things happens: the result is delivered and the file becomes the
- * caller's ({@link Job#handOver()}), or the job removes the file. After either, the job has no file:
+ * caller's ({@link Job#handOver()}, which looks at the file once more), or the job removes the file. After either, the job has no file:
  * whatever it is asked to do later - a second discard, a late clean-up - touches nothing, even if
  * another capture has taken the same name in the meantime. Cancelling a job ({@link Job#discard()})
  * is not the same as giving the name up: while the job's thread may still be writing, the file stays
@@ -321,6 +321,7 @@ final class StillImageProcessor {
             encodedBytes = target.length();
 
             if (request.storeToFile) {
+                owned.complete();
                 return target.getAbsolutePath();
             }
             try {
@@ -350,6 +351,7 @@ final class StillImageProcessor {
             File target = reserve(RESULT_PREFIX, 8);
             io.writeBytes(encoded, target);
             owned.stopIfCancelled();
+            owned.complete();
             return target.getAbsolutePath();
         }
 
@@ -427,11 +429,15 @@ final class StillImageProcessor {
         }
 
         /**
-         * The result was delivered: the file is the caller's now. The job gives up its claim
-         * without touching the file, and nothing it is asked to do afterwards can remove it.
+         * The result is being delivered: a stored picture is the caller's now. The job gives up its
+         * claim without touching the file, and nothing it is asked to do afterwards can remove it.
+         *
+         * @return false when the picture is to be stored and is not there any more as it was
+         *         finished: it must not be delivered. A base64 result has no file and is always
+         *         delivered
          */
-        void handOver() {
-            owned.handOver();
+        boolean handOver() {
+            return owned.handOver() || !request.storeToFile;
         }
 
         /** @return the file this job owns, while it exists; otherwise null. For tests. */

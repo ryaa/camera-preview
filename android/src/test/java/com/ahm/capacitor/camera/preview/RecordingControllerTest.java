@@ -227,6 +227,8 @@ public class RecordingControllerTest {
         final List<Long> binds = new ArrayList<>();
         final List<String> starts = new ArrayList<>();
         final List<Long> ended = new ArrayList<>();
+        /** The same calls with what they said about the preview: whether it stays. */
+        final List<String> handedBack = new ArrayList<>();
         final List<String> recorders = new ArrayList<>();
         RuntimeException bindFailure;
         RuntimeException startFailure;
@@ -278,9 +280,11 @@ public class RecordingControllerTest {
         }
 
         @Override
-        public boolean onRecordingEnded(long id) {
+        public boolean onRecordingEnded(long id, boolean previewStays) {
             ended.add(id);
-            return previewComingBack;
+            handedBack.add("#" + id + (previewStays ? " stays" : " leaves"));
+            // As the session does: nothing is bound for a preview that is leaving.
+            return previewStays && previewComingBack;
         }
     }
 
@@ -668,6 +672,231 @@ public class RecordingControllerTest {
         assertEquals("the start made from inside the answer was accepted", State.PREPARING, controller.state());
         assertTrue(host.settlementsOf("s2").isEmpty());
         assertEquals(2, camera.binds.size());
+    }
+
+    // ------------------------------------------------------------------ a preview that is leaving
+
+    /** What takes the camera away in the same turn in which the recording is told. */
+    private enum Departure {
+        PAUSE,
+        STOP,
+        DESTROY
+    }
+
+    private void depart(Departure departure) {
+        switch (departure) {
+            case PAUSE:
+                controller.onHostPause(camera);
+                return;
+            case STOP:
+                controller.onPreviewStopping(camera);
+                return;
+            default:
+                controller.onDestroy();
+        }
+    }
+
+    /** How far the recording had come, and how its recorder answers. */
+    private enum Reached {
+        PREPARING,
+        PREPARING_WITH_A_STOP_CALL,
+        STARTING_AND_FINALISED_INSIDE_STOP,
+        STARTING_AND_THE_RECORDER_CANNOT_BE_STOPPED,
+        RECORDING_AND_FINALISED_INSIDE_STOP,
+        RECORDING_AND_THE_RECORDER_CANNOT_BE_STOPPED
+    }
+
+    private long reach(Reached reached) {
+        switch (reached) {
+            case PREPARING:
+            case PREPARING_WITH_A_STOP_CALL:
+                controller.start("s1", false, 0, camera);
+                assertEquals(State.PREPARING, controller.state());
+                return controller.currentId();
+            case STARTING_AND_FINALISED_INSIDE_STOP:
+            case STARTING_AND_THE_RECORDER_CANNOT_BE_STOPPED:
+                startToStarting("s1");
+                break;
+            default:
+                startToRecording("s1");
+        }
+        final long id = controller.currentId();
+        if (reached == Reached.STARTING_AND_FINALISED_INSIDE_STOP || reached == Reached.RECORDING_AND_FINALISED_INSIDE_STOP) {
+            camera.handle.duringStop = new Runnable() {
+                @Override
+                public void run() {
+                    finalized(id, RecordingResult.ERROR_NONE);
+                }
+            };
+        } else {
+            camera.handle.stopFailure = new IllegalStateException("stop");
+            camera.handle.closeFailure = new IllegalStateException("close");
+        }
+        return id;
+    }
+
+    /**
+     * The camera of a preview that is paused, stopped or destroyed goes in the same turn. Whatever
+     * ends inside that turn hands it back as a camera that is leaving: nothing is to be bound on it.
+     */
+    @Test
+    public void aRecordingThatEndsWhileItsPreviewLeaves_saysSoWhenItHandsTheCameraBack_onceAndSettlesOnce() throws IOException {
+        for (Departure departure : Departure.values()) {
+            for (Reached reached : Reached.values()) {
+                String label = departure + " while " + reached;
+                host = new FakeHost();
+                camera = new FakeCamera();
+                camera.previewComingBack = true;
+                controller = new RecordingController(
+                    host,
+                    new VideoFileStore(folder.newFolder(departure + "-" + reached), VideoFileStoreTest.FILE_KEY)
+                );
+                long id = reach(reached);
+                if (reached == Reached.PREPARING_WITH_A_STOP_CALL) {
+                    // Ends the recording by itself, with the preview staying; the departure finds none.
+                    controller.stop("p1");
+                    assertEquals(label, Arrays.asList("#" + id + " stays"), camera.handedBack);
+                    depart(departure);
+                    assertEquals(label + ": handed back once", 1, camera.handedBack.size());
+                    assertEquals(label, 1, host.settlementsOf("p1").size());
+                } else {
+                    depart(departure);
+                    assertEquals(label, Arrays.asList("#" + id + " leaves"), camera.handedBack);
+                }
+                assertEquals(label, 1, host.settlementsOf("s1").size());
+                assertEquals(label, State.IDLE, controller.state());
+                assertFalse(label + ": nobody waits for a preview that is gone", controller.isHandingOver());
+                assertEquals(label, 0, host.liveTimers());
+                int settled = host.settlements.size();
+                host.fireStaleTimers();
+                finalized(id, RecordingResult.ERROR_NONE);
+                assertEquals(label + ": nothing is settled by what comes late", settled, host.settlements.size());
+                assertEquals(label + ": nor is the camera handed back again", 1, camera.handedBack.size());
+            }
+        }
+    }
+
+    @Test
+    public void aRecordingThatWaitsForTheMicrophoneWhenItsPreviewIsStoppedOrDestroyed_handsBackACameraThatLeaves() {
+        for (Departure departure : new Departure[] { Departure.STOP, Departure.DESTROY }) {
+            host = new FakeHost();
+            host.granted = false;
+            camera = new FakeCamera();
+            controller = new RecordingController(host, new VideoFileStore(directory, VideoFileStoreTest.FILE_KEY));
+            controller.start("s1", false, 0, camera);
+            assertEquals(State.AWAITING_PERMISSION, controller.state());
+            depart(departure);
+            assertEquals(departure.toString(), Arrays.asList("#1 leaves"), camera.handedBack);
+            assertSettledOnce("s1", "rejected " + RecordingController.ERROR_STOPPED_BEFORE_STARTED);
+        }
+    }
+
+    /** Only the turn of the departure says so: what ends at any other time is the session's to decide about. */
+    @Test
+    public void everyOtherEndOfARecording_handsBackACameraWhosePreviewStays() {
+        // The recorder finalises after the turn of the pause: the session knows by then that it is paused.
+        long id = startToRecording("s1");
+        controller.onHostPause(camera);
+        assertTrue("the recorder has not finished yet", camera.handedBack.isEmpty());
+        finalized(id, RecordingResult.ERROR_NONE);
+        controller.onHostResume();
+        controller.stop("p1");
+
+        id = startToRecording("s2");
+        controller.stop("p2");
+        finalized(id, RecordingResult.ERROR_NONE);
+
+        id = startToRecording("s3");
+        finalized(id, RecordingResult.ERROR_DURATION_LIMIT_REACHED);
+
+        id = startToRecording("s4");
+        controller.stop("p4");
+        host.advance(RecordingController.RECORD_FINALIZE_TIMEOUT_MS);
+
+        controller.start("s5", false, 0, camera);
+        controller.stop("p5");
+
+        controller.start("s6", false, 0, camera);
+        controller.onRecordingSetFailed(camera, controller.currentId(), "no such set");
+
+        controller.start("s7", false, 0, camera);
+        host.advance(RecordingController.PREPARE_TIMEOUT_MS);
+
+        camera.bindFailure = new IllegalStateException("bind");
+        controller.start("s8", false, 0, camera);
+        camera.bindFailure = null;
+
+        camera.startFailure = new IllegalStateException("start");
+        controller.start("s9", false, 0, camera);
+        controller.onRecordingSetReady(camera, controller.currentId());
+        camera.startFailure = null;
+
+        controller.start("s10", false, 0, camera);
+        controller.onPreviewFailed(camera, "the camera was lost");
+
+        List<String> expected = new ArrayList<>();
+        for (int n = 1; n <= 10; n++) {
+            expected.add("#" + n + " stays");
+        }
+        assertEquals(expected, camera.handedBack);
+    }
+
+    // ------------------------------------------------------------------ an idle preview that does not come back
+
+    /**
+     * The session says that nothing is coming back when the idle use cases could not be bound: the
+     * answer is given in the turn of the Finalize, and no timer is armed for it.
+     */
+    @Test
+    public void aStopCallWithNoPreviewToWaitFor_isAnsweredInTheTurnOfTheFinalize_withoutATimer() {
+        for (int error : new int[] { RecordingResult.ERROR_NONE, RecordingResult.ERROR_ENCODING_FAILED }) {
+            host = new FakeHost();
+            camera = new FakeCamera();
+            controller = new RecordingController(host, new VideoFileStore(directory, VideoFileStoreTest.FILE_KEY));
+            long id = startToRecording("s1");
+            controller.stop("p1");
+            int timers = host.timers.size();
+            finalized(id, error);
+            assertEquals(1, host.settlementsOf("p1").size());
+            assertFalse(controller.isHandingOver());
+            assertEquals("no bound was armed for a wait that never began", timers, host.timers.size());
+            assertNothingElseAnswers();
+        }
+    }
+
+    /** What ended one wait is not taken for the end of the next one. */
+    @Test
+    public void whatEndedAnEarlierWait_endsNoLaterOne() {
+        for (String ended : new String[] { "ready", "failed", "timeout" }) {
+            host = new FakeHost();
+            camera = new FakeCamera();
+            controller = new RecordingController(host, new VideoFileStore(directory, VideoFileStoreTest.FILE_KEY));
+            endWithTheStopCallWaitingForThePreview();
+            if (ended.equals("ready")) {
+                controller.onPreviewReady(camera);
+            } else if (ended.equals("failed")) {
+                controller.onPreviewFailed(camera, "the camera was lost");
+            } else {
+                host.advance(RecordingController.HANDOVER_TIMEOUT_MS);
+            }
+            assertEquals(ended, 1, host.settlementsOf("p1").size());
+
+            camera.handle = new FakeHandle();
+            long second = startToRecording("s2");
+            controller.stop("p2");
+            finalized(second, RecordingResult.ERROR_NONE);
+            assertTrue(ended, controller.isHandingOver());
+            host.fireStaleTimers();
+            finalized(second, RecordingResult.ERROR_NONE);
+            finalized(second - 1, RecordingResult.ERROR_NONE);
+            assertTrue(ended + ": the second wait goes on", host.settlementsOf("p2").isEmpty());
+            controller.stop("p3");
+            assertSettledOnce("p3", "rejected " + RecordingController.ERROR_STOP_IN_PROGRESS);
+            controller.onPreviewReady(camera);
+            assertEquals(ended, 1, host.settlementsOf("p2").size());
+            assertEquals(ended, 1, host.settlementsOf("p1").size());
+            assertNothingElseAnswers();
+        }
     }
 
     // ------------------------------------------------------------------ REC-U04: identity

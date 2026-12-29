@@ -22,6 +22,8 @@ final class StillPipeline {
     static final String ERROR_OUT_OF_MEMORY = "Picture too large (memory)";
     static final String ERROR_PREFIX = "failed to take picture: ";
     static final String ERROR_METADATA = ERROR_PREFIX + "could not write image metadata";
+    /** The stored picture is not there, at the moment of its delivery, as it was finished. */
+    static final String ERROR_FILE_CHANGED = ERROR_PREFIX + "the picture file was removed or changed before it was delivered";
 
     /** Thrown by the steps when the picture was written but its metadata could not be. */
     static final class MetadataWriteException extends Exception {

@@ -258,22 +258,119 @@ public class PictureFileTest {
 
     // ------------------------------------------------------------------ delivery
 
+    /** A stored picture whose work is done and whose result waits for its delivery. */
+    private File finished(PictureFile picture, byte[] bytes) throws IOException {
+        picture.beginWork();
+        File file = reserve(picture, "0a0b0c0d");
+        write(file, bytes);
+        picture.complete();
+        picture.endWork();
+        return file;
+    }
+
     /** Once the picture has been delivered it is the caller's: no later clean-up removes it. */
     @Test
     public void aDeliveredPictureIsNeverRemovedByItsCapture() throws IOException {
-        PictureFile picture = new PictureFile();
-        picture.beginWork();
-        File file = reserve(picture, "0a0b0c0d");
-        write(file, OLD);
-        picture.endWork();
+        PictureFile picture = new PictureFile(VideoFileStoreTest.FILE_KEY);
+        File file = finished(picture, OLD);
 
-        picture.handOver();
+        assertTrue("it is there as it was finished", picture.handOver());
 
         assertNull(picture.owned());
         picture.cancel();
         picture.remove();
         picture.endWork();
         assertArrayEquals(OLD, read(file));
+    }
+
+    /** The picture lay in the cache directory between its end and its delivery, and is not there any more. */
+    @Test
+    public void aPictureThatIsGoneWhenItIsDelivered_isNotDelivered() throws IOException {
+        PictureFile picture = new PictureFile(VideoFileStoreTest.FILE_KEY);
+        File file = finished(picture, OLD);
+        Files.delete(file.toPath());
+
+        assertFalse(picture.handOver());
+
+        assertFalse("and is not made again", file.exists());
+        assertFalse("nor is it asked about twice", picture.handOver());
+    }
+
+    @Test
+    public void aPictureThatWasEmptiedCutShortOrMadeLonger_isNotDelivered_andIsLeftWhereItIs() throws IOException {
+        for (byte[] left : new byte[][] { new byte[0], Arrays.copyOf(OLD, OLD.length - 1), Arrays.copyOf(OLD, OLD.length + 1) }) {
+            PictureFile picture = new PictureFile(VideoFileStoreTest.FILE_KEY);
+            File file = finished(picture, OLD);
+            write(file, left);
+
+            assertFalse(left.length + " bytes of " + OLD.length, picture.handOver());
+
+            picture.cancel();
+            picture.remove();
+            assertArrayEquals("whoever changed it may own it: it is not deleted", left, read(file));
+            Files.delete(file.toPath());
+        }
+    }
+
+    /** Same name, same length, another file: told apart where the file system says so, and never deleted. */
+    @Test
+    public void anotherFileUnderTheNameOfThePicture_isNeitherDeliveredNorDeleted() throws IOException {
+        final Object[] identity = { "the picture" };
+        PictureFile picture = new PictureFile((file) -> file.exists() ? identity[0] : null);
+        File file = finished(picture, OLD);
+        Files.delete(file.toPath());
+        byte[] others = Arrays.copyOf(NEW, OLD.length);
+        write(file, others);
+        identity[0] = "another file";
+
+        assertFalse(picture.handOver());
+
+        picture.cancel();
+        assertArrayEquals(others, read(file));
+    }
+
+    /** Where nothing tells one file from another, the length is what there is to go by. */
+    @Test
+    public void aFileThatCannotBeIdentified_isDeliveredByItsLength() throws IOException {
+        PictureFile picture = new PictureFile((file) -> null);
+        finished(picture, OLD);
+        assertTrue(picture.handOver());
+
+        PictureFile shortened = new PictureFile((file) -> null);
+        Files.delete(new File(directory, PREFIX + "0a0b0c0d" + SUFFIX).toPath());
+        write(finished(shortened, OLD), new byte[] { 1 });
+        assertFalse(shortened.handOver());
+    }
+
+    /** A picture whose work never got to its end is not a picture, whatever its file holds. */
+    @Test
+    public void aFileThatWasNeverCompleted_orCompletedEmpty_isNotDelivered() throws IOException {
+        PictureFile picture = new PictureFile(VideoFileStoreTest.FILE_KEY);
+        picture.beginWork();
+        write(reserve(picture, "0a0b0c0d"), OLD);
+        picture.endWork();
+        assertFalse(picture.handOver());
+
+        PictureFile empty = new PictureFile(VideoFileStoreTest.FILE_KEY);
+        empty.beginWork();
+        reserve(empty, "0a0b0c0e");
+        empty.complete();
+        empty.endWork();
+        assertFalse(empty.handOver());
+
+        assertFalse("a capture without a file has none to deliver", new PictureFile(VideoFileStoreTest.FILE_KEY).handOver());
+    }
+
+    /** The cancellation of a finished picture that nobody received still removes it, as before. */
+    @Test
+    public void aFinishedPictureThatIsCancelledBeforeItsDelivery_isRemoved_andNotDelivered() throws IOException {
+        PictureFile picture = new PictureFile(VideoFileStoreTest.FILE_KEY);
+        File file = finished(picture, OLD);
+
+        picture.cancel();
+
+        assertFalse(file.exists());
+        assertFalse(picture.handOver());
     }
 
     @Test

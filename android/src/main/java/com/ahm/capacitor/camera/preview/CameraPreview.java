@@ -79,6 +79,20 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
     /** The running preview, or null. Created and cleared on the main thread only. */
     private volatile CameraXPreviewSession session;
 
+    /**
+     * The activity this plugin works for: another object after every {@link #load()}, and null
+     * from the beginning of that activity's destruction. A call reaches the main thread through
+     * two queues, the bridge's and the activity's, and a permission answer through a third; none
+     * of them is emptied by the destruction, the view that holds the WebView outlives it, and a
+     * host may give this plugin object to the bridge of its next activity while something is still
+     * in them. So a call takes this with it when it arrives ({@link #hostOfACall()}), and whatever
+     * would save the call, ask for a permission, change the host or make a session asks first, on
+     * the main thread, where this is set, whether it is still the same ({@link #rejectUnlessFor}).
+     */
+    private volatile Object liveHost;
+
+    private static final Runnable NOTHING = () -> {};
+
     /** The recordings of this plugin instance. Main thread only; set by {@link #load()}. */
     private RecordingController recording;
 
@@ -93,6 +107,9 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
     @Override
     public void load() {
         super.load();
+        // A host may give the same plugin object to the bridge of its next activity. It is open
+        // again then, for the calls of that bridge: none of an earlier one has this object.
+        liveHost = new Object();
         recording = new RecordingController(new RecordingHost(), new VideoFileStore(getContext().getCacheDir()));
         recordingEvents = new RecordingEvents(recording);
         try {
@@ -113,12 +130,25 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
     }
 
     @PluginMethod
-    public void start(PluginCall call) {
+    public void start(final PluginCall call) {
+        final Object callHost = hostOfACall();
         if (PermissionState.GRANTED.equals(getPermissionState(CAMERA_PERMISSION_ALIAS))) {
-            startCamera(call);
-        } else {
-            requestPermissionForAlias(CAMERA_PERMISSION_ALIAS, call, "handleCameraPermissionResult");
+            startCamera(call, callHost);
+            return;
         }
+        // The activity can be destroyed before this thread gets here, and while it looks the
+        // permission up. The request saves the call for an answer and needs a launcher that the
+        // destruction takes away, so it is made on the main thread, where the activity is
+        // destroyed: nothing comes between the look at the host and the request there.
+        bridge
+            .getActivity()
+            .runOnUiThread(() -> {
+                if (rejectUnlessFor(callHost, call, CameraXPreviewSession.ERROR_DESTROYED_BEFORE_OPERATION)) {
+                    // Nobody is asked for a permission on behalf of an activity that is gone.
+                    return;
+                }
+                requestPermissionForAlias(CAMERA_PERMISSION_ALIAS, call, "handleCameraPermissionResult");
+            });
     }
 
     @PluginMethod
@@ -422,6 +452,7 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
      */
     @PluginMethod
     public void startRecordVideo(final PluginCall call) {
+        final Object callHost = hostOfACall();
         final boolean withFlash = Boolean.TRUE.equals(call.getBoolean("withFlash", false));
         final Integer maxDuration = call.getInt("maxDuration", 0);
         bridge
@@ -430,6 +461,9 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
                 new Runnable() {
                     @Override
                     public void run() {
+                        if (rejectUnlessFor(callHost, call, RecordingController.ERROR_STOPPED_BEFORE_STARTED)) {
+                            return;
+                        }
                         CameraXPreviewSession activeSession = session;
                         // Saved first: from here on the controller answers the call, by its id,
                         // whether it turns it away at once or keeps it until the recorder starts.
@@ -452,12 +486,17 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
      */
     @PluginMethod
     public void stopRecordVideo(final PluginCall call) {
+        final Object callHost = hostOfACall();
         bridge
             .getActivity()
             .runOnUiThread(
                 new Runnable() {
                     @Override
                     public void run() {
+                        // The controller has let go of the bridge: a call saved now would stay saved.
+                        if (rejectUnlessFor(callHost, call, RecordingController.ERROR_DESTROYED)) {
+                            return;
+                        }
                         bridge.saveCall(call);
                         recording.stop(call.getCallbackId(), hasCamera());
                     }
@@ -479,14 +518,16 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
     @PermissionCallback
     private void handleCameraPermissionResult(PluginCall call) {
         if (PermissionState.GRANTED.equals(getPermissionState(CAMERA_PERMISSION_ALIAS))) {
-            startCamera(call);
+            // On the main thread. The bridge that saved the call for this answer is the one that
+            // passes it on, so the activity of now is the one that asked, or is gone.
+            startCamera(call, liveHost);
         } else {
             Logger.debug(getLogTag(), "User denied camera permission: " + getPermissionState(CAMERA_PERMISSION_ALIAS).toString());
             call.reject("Permission failed: user denied access to camera.");
         }
     }
 
-    private void startCamera(final PluginCall call) {
+    private void startCamera(final PluginCall call, final Object callHost) {
         String position = call.getString("position");
         final boolean frontCamera = !(position == null || position.isEmpty() || "rear".equals(position));
 
@@ -512,6 +553,10 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
                 new Runnable() {
                     @Override
                     public void run() {
+                        // Also the way of a permission that was granted after the activity was gone.
+                        if (rejectUnlessFor(callHost, call, CameraXPreviewSession.ERROR_DESTROYED_BEFORE_OPERATION)) {
+                            return;
+                        }
                         if (session != null) {
                             call.reject("camera already started");
                             return;
@@ -602,6 +647,49 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
                     }
                 }
             );
+    }
+
+    /**
+     * What a call that arrives is for: the activity of now, or null when that is being destroyed
+     * or the call was sent to the bridge of an activity before it. Asked on the thread the bridge
+     * calls on, before anything else, and given to {@link #rejectUnlessFor} on the main thread.
+     *
+     * <p>A bridge tells the thread of its calls to end when its activity is destroyed, and that
+     * thread still runs what was queued on it; the next bridge may have loaded this plugin object
+     * by then. The host is read first and the thread asked second: a host that was set after this
+     * thread was told to end is then never taken for the one the call was sent to.
+     */
+    private Object hostOfACall() {
+        Object current = liveHost;
+        return current != null && calledOnAThreadThatIsEnding() ? null : current;
+    }
+
+    /**
+     * Whether the looper of this thread has been told to quit. {@link Handler#post} tells: it
+     * queues nothing then and returns false, and what it queues on a thread that goes on does
+     * nothing. The main thread and a thread without a looper are never taken for one that ends.
+     */
+    private static boolean calledOnAThreadThatIsEnding() {
+        Looper looper = Looper.myLooper();
+        return looper != null && looper != Looper.getMainLooper() && !new Handler(looper).post(NOTHING);
+    }
+
+    /**
+     * Turns away a call whose activity is not the one this plugin works for any more: it has been
+     * destroyed, whether or not another one has come after it. The call is answered once, which
+     * also releases it if it was saved for a permission; whether the answer still reaches a page
+     * is not this plugin's to say. Main thread.
+     *
+     * @param callHost what {@link #hostOfACall()} gave when the call arrived
+     * @return true when the call has been rejected with {@code message}
+     */
+    private boolean rejectUnlessFor(Object callHost, PluginCall call, String message) {
+        if (callHost != null && callHost == liveHost) {
+            return false;
+        }
+        Logger.debug(getLogTag(), call.getMethodName() + " came after the activity was destroyed; rejected");
+        call.reject(message);
+        return true;
     }
 
     /**
@@ -705,6 +793,8 @@ public class CameraPreview extends Plugin implements CameraXPreviewSession.Liste
 
     @Override
     protected void handleOnDestroy() {
+        // First: from here on nothing begins any more, whatever is still queued.
+        liveHost = null;
         CameraXPreviewSession activeSession = session;
         session = null;
         // Settles the recording calls that wait and lets go of this plugin: the recorder may

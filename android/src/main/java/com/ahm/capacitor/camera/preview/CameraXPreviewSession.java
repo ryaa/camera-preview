@@ -414,6 +414,11 @@ final class CameraXPreviewSession implements RecordingController.Camera {
             return control.startFocusAndMetering(action);
         }
 
+        /** The request for a picture. A test may throw instead, or answer it in its own time, or not at all. */
+        void takePicture(ImageCapture capture, Executor executor, ImageCapture.OnImageCapturedCallback callback) {
+            capture.takePicture(executor, callback);
+        }
+
         /** Called before each bind attempt; throwing makes that attempt fail. */
         void beforeBind(BindLadder.Configuration configuration) throws Exception {}
 
@@ -1889,17 +1894,22 @@ final class CameraXPreviewSession implements RecordingController.Camera {
      * taking the touches of the page under it, and the listener is told so that it can undo what
      * the start did to the host. Once per failure; a session that fails again before it has shown
      * a frame has nothing more to give back.
+     *
+     * <p>Whoever owns recordings is told every time: a stop call may be waiting for just the
+     * preview that has failed now, after an earlier one had failed as well.
      */
     private void releaseHost() {
-        if (closed || hostReleased) {
+        if (closed) {
             return;
         }
-        hostReleased = true;
-        if (container != null) {
-            container.setClickable(false);
+        if (!hostReleased) {
+            hostReleased = true;
+            if (container != null) {
+                container.setClickable(false);
+            }
+            event("host released: the preview failed");
+            listener.onPreviewFailed(this);
         }
-        event("host released: the preview failed");
-        listener.onPreviewFailed(this);
         if (recordingListener != null) {
             recordingListener.onPreviewFailed(this, "the camera preview failed");
         }
@@ -2813,6 +2823,8 @@ final class CameraXPreviewSession implements RecordingController.Camera {
         }
         final long token = captureCoordinator.beginCapture(hasCamera(), isPreviewReady(), hostResumed, this::reportCaptureError);
         if (token == CaptureCoordinator.NO_CAPTURE) {
+            // Refused after a wait, for instance. As above: what waited for its end is done now.
+            afterCapture();
             return;
         }
         final long number = ++captureCount;
@@ -2843,7 +2855,8 @@ final class CameraXPreviewSession implements RecordingController.Camera {
                     throw new IllegalStateException("camera was released before the capture started");
                 }
                 shutterCallCount.incrementAndGet();
-                g.capture.takePicture(
+                hooks.takePicture(
+                    g.capture,
                     stillExecutor,
                     new ImageCapture.OnImageCapturedCallback() {
                         @Override
@@ -2867,8 +2880,10 @@ final class CameraXPreviewSession implements RecordingController.Camera {
             this::reportCaptureError
         );
         if (!captureCoordinator.isCaptureActive(token)) {
-            // The capture could not even be started and has been rejected above.
+            // The capture could not even be started and has been rejected above. Nothing of it
+            // will be delivered later, so what waited for its end is done now.
             forget(capture);
+            afterCapture();
         }
     }
 
@@ -2937,9 +2952,15 @@ final class CameraXPreviewSession implements RecordingController.Camera {
             if (finalOutcome != null && finalOutcome.isSuccess()) {
                 logCapture(capture, options, finalSource, finalJob, nominalWidth, nominalHeight, deliveredAt);
                 // The picture is the caller's from here on: the job gives up its claim to the
-                // file, so that nothing it is asked to do later can remove it.
-                finalJob.handOver();
-                listener.onPictureTaken(finalOutcome.value);
+                // file, so that nothing it is asked to do later can remove it. A stored picture
+                // has waited for this turn in a directory that others may clean up: it is looked
+                // at once more, now, and a path is not handed out for what is not there as it was
+                // finished. What has the name then is left where it is.
+                if (finalJob.handOver()) {
+                    listener.onPictureTaken(finalOutcome.value);
+                } else {
+                    reportCaptureError(StillPipeline.ERROR_FILE_CHANGED);
+                }
             } else {
                 if (finalJob != null) {
                     finalJob.discard();
@@ -3314,9 +3335,13 @@ final class CameraXPreviewSession implements RecordingController.Camera {
         checkMainThread();
         final Bound g = current;
         final FrameTap tap = g != null && g.bound && !g.failed && g.analysis != null ? g.tap : null;
+        // The use cases of a recording have no stream for samples. When they are still bound after
+        // it, for a picture in flight, the idle preview is on its way back and not ready; they are
+        // not the reduced idle set, which is sampled from its view.
+        final boolean idle = g == null || g.recordingId == 0L;
         final SampleRequestTracker.Request request = sampleGate.admit(
             hasCamera(),
-            isPreviewReady(),
+            idle && isPreviewReady(),
             hostResumed,
             quality,
             tap != null ? tap.tracker : null,
@@ -4209,15 +4234,18 @@ final class CameraXPreviewSession implements RecordingController.Camera {
      * use cases are bound again when its generation is still the current one of a session that is
      * live and resumed - with the rectangle and the rotation that are current now, which is where
      * a turn made during the recording takes effect. Otherwise nothing is bound here: a resume
-     * binds the idle use cases, and a stopped session has none.
+     * binds the idle use cases, and a stopped session has none. A preview that is leaving is not
+     * seen to leave by the session yet: the recording is told first, so that its recorder stops
+     * before the camera goes. {@code previewStays} says so.
      *
-     * @return true when the idle preview of this session is on its way - bound here, or by a resume
-     *         that came before the recorder had finished - and does not show frames yet. Whoever
-     *         owns the recording is then told by {@link RecordingListener#onIdlePreviewReady} or
+     * @return true when the idle preview of this session is on its way - bound here, or waiting
+     *         here for a picture in flight, or bound by a resume that came before the recorder had
+     *         finished - and does not show frames yet. Whoever owns the recording is then told by
+     *         {@link RecordingListener#onIdlePreviewReady} or
      *         {@link RecordingListener#onPreviewFailed}, unless a pause or a stop comes first
      */
     @Override
-    public boolean onRecordingEnded(long id) {
+    public boolean onRecordingEnded(long id, boolean previewStays) {
         checkMainThread();
         if (recordingClaim != id) {
             return false;
@@ -4236,35 +4264,44 @@ final class CameraXPreviewSession implements RecordingController.Camera {
                 Log.w(TAG, "the light of recording #" + id + " could not be released: " + CaptureCoordinator.describe(exception));
             }
         }
-        if (closed || g == null || g.failed || !hostResumed || evidence.isFailed()) {
+        if (!previewStays || closed || g == null || g.failed || !hostResumed || evidence.isFailed()) {
             return false;
         }
-        if (g.recordingId != id) {
-            // Another generation is current already: the idle one that a resume bound while the
-            // recorder was still finishing, for instance. Nothing is bound for it a second time.
-            return g.recordingId == 0L && !isPreviewReady();
+        if (g.recordingId == id) {
+            restoreIdleUseCases();
         }
-        return restoreIdleUseCases();
+        // Otherwise another generation is current already: the idle one that a resume bound while
+        // the recorder was still finishing, for instance. Nothing is bound for it a second time.
+        return isIdlePreviewComingBack();
     }
 
     /**
-     * Replaces the generation of a recording that is over with an idle one, after a capture in flight.
-     *
-     * @return true when the idle generation was opened here; false when that waits for a capture
+     * Asked after the idle use cases were restored, and not assumed: the bind can have failed on
+     * both of its steps by now, and whoever owns recordings has been told so already.
      */
-    private boolean restoreIdleUseCases() {
+    private boolean isIdlePreviewComingBack() {
+        Bound g = current;
+        if (closed || !hostResumed || g == null || g.failed || evidence.isFailed()) {
+            return false;
+        }
+        // The generation of a recording that is over is kept for a picture in flight only: the
+        // idle one follows it.
+        return g.recordingId != 0L || !isPreviewReady();
+    }
+
+    /** Replaces the generation of a recording that is over with an idle one, after a capture in flight. */
+    private void restoreIdleUseCases() {
         if (isCaptureBusy()) {
             // As for a change of the view port: the capture keeps the generation it was accepted
             // on, and the geometry check that follows it gets here again.
             geometryChangedDuringCapture = true;
             event("idle use cases deferred: a capture is in flight");
-            return false;
+            return;
         }
         event("recording ended: binding the idle use cases");
         Bound idle = openGeneration(GenerationEvidence.Reason.RECORDING_END);
         idle.firstStep = idleStepBeforeRecording;
         pump();
-        return true;
     }
 
     /** Keeps the preview of a recording generation upright; nothing else of the generation changes. */

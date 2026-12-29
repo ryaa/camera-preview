@@ -41,7 +41,8 @@ import java.util.Map;
  *   <li><b>A stop call is answered when the camera can be used again.</b> Handing the camera back
  *       binds the idle use cases again, which takes a moment in which {@code capture()} is turned
  *       away as during any rebind. A {@code stopRecordVideo()} that waits for the recording is
- *       therefore settled when that preview shows frames - at once when nothing is being bound,
+ *       therefore settled when that preview shows frames - at once when nothing is being bound
+ *       or the binding has failed already,
  *       when the host pauses, the preview is stopped or fails or the host is destroyed, and after
  *       {@link #HANDOVER_TIMEOUT_MS} at the latest. The recording itself is over before that:
  *       this wait decides only when its answer is given, never what the answer is.
@@ -176,11 +177,14 @@ final class RecordingController {
          * recording use cases are still bound on a session that is live and resumed, bind the idle
          * ones again. Called once per recording that was accepted.
          *
+         * @param previewStays false when the preview is being paused, stopped or destroyed in this
+         *        same turn: its camera goes right after this call, and nothing is bound for it
          * @return true when the idle preview of a live, resumed session is on its way and does not
          *         show frames yet: {@link #onPreviewReady}, {@link #onPreviewFailed}, a pause or
-         *         a stop of the preview follows
+         *         a stop of the preview follows. False when there is nothing to wait for - also
+         *         when the idle use cases were asked for and could not be bound
          */
-        boolean onRecordingEnded(long id);
+        boolean onRecordingEnded(long id, boolean previewStays);
     }
 
     /** The recorder's handle of one recording that was started. */
@@ -384,6 +388,8 @@ final class RecordingController {
     /** Not null while the answer of a stop call waits for the idle preview; the state is IDLE then. */
     private Handover handover;
     private Outcome retained;
+    /** The preview that is told to go in the call that runs now, or null: its camera is not handed back to be bound again. */
+    private Camera leaving;
     private long ids;
     private boolean destroyed;
     /** Between {@link #onHostPause} and {@link #onHostResume}: what the user is shown then is not timed. */
@@ -869,20 +875,25 @@ final class RecordingController {
         if (attempt == null || attempt.camera != camera) {
             return;
         }
-        switch (state) {
-            case PREPARING:
-                finish(attempt, ERROR_PAUSED_BEFORE_STARTED, null, FileFate.DELETE);
-                return;
-            case STARTING:
-                cancelStart(attempt, ERROR_PAUSED_BEFORE_STARTED);
-                return;
-            case RECORDING:
-                // The stop is asked for first; the camera goes right after, and neither waits.
-                beginFinalizing(attempt, "pause");
-                return;
-            default:
-                // AWAITING_PERMISSION: the dialog itself pauses the host. FINALIZING: already asked.
-                return;
+        leaving = camera;
+        try {
+            switch (state) {
+                case PREPARING:
+                    finish(attempt, ERROR_PAUSED_BEFORE_STARTED, null, FileFate.DELETE);
+                    return;
+                case STARTING:
+                    cancelStart(attempt, ERROR_PAUSED_BEFORE_STARTED);
+                    return;
+                case RECORDING:
+                    // The stop is asked for first; the camera goes right after, and neither waits.
+                    beginFinalizing(attempt, "pause");
+                    return;
+                default:
+                    // AWAITING_PERMISSION: the dialog itself pauses the host. FINALIZING: already asked.
+                    return;
+            }
+        } finally {
+            leaving = null;
         }
     }
 
@@ -893,19 +904,24 @@ final class RecordingController {
         if (attempt == null || attempt.camera != camera) {
             return;
         }
-        switch (state) {
-            case AWAITING_PERMISSION:
-            case PREPARING:
-                finish(attempt, ERROR_STOPPED_BEFORE_STARTED, null, FileFate.DELETE);
-                return;
-            case STARTING:
-                cancelStart(attempt, ERROR_STOPPED_BEFORE_STARTED);
-                return;
-            case RECORDING:
-                beginFinalizing(attempt, "stop");
-                return;
-            default:
-                return;
+        leaving = camera;
+        try {
+            switch (state) {
+                case AWAITING_PERMISSION:
+                case PREPARING:
+                    finish(attempt, ERROR_STOPPED_BEFORE_STARTED, null, FileFate.DELETE);
+                    return;
+                case STARTING:
+                    cancelStart(attempt, ERROR_STOPPED_BEFORE_STARTED);
+                    return;
+                case RECORDING:
+                    beginFinalizing(attempt, "stop");
+                    return;
+                default:
+                    return;
+            }
+        } finally {
+            leaving = null;
         }
     }
 
@@ -1145,7 +1161,7 @@ final class RecordingController {
         // a settlement finds the camera and the controller as they are from now on.
         boolean previewComingBack = false;
         try {
-            previewComingBack = attempt.camera.onRecordingEnded(attempt.id);
+            previewComingBack = attempt.camera.onRecordingEnded(attempt.id, !destroyed && attempt.camera != leaving);
         } catch (RuntimeException failure) {
             host.log("recording #" + attempt.id + " the camera could not be handed back: " + CaptureCoordinator.describe(failure));
         }
@@ -1165,9 +1181,10 @@ final class RecordingController {
     }
 
     /**
-     * The recording is over and its answer decided; the idle use cases are being bound again. The
-     * stop call gets its answer when they show frames, so that the call the app makes next finds
-     * a camera it can use. Whatever else ends the wait gives the same answer.
+     * The recording is over and its answer decided; the idle use cases are being bound again, or
+     * wait for a picture in flight and are bound then. The stop call gets its answer when they show
+     * frames, so that the call the app makes next finds a camera it can use. Whatever else ends the
+     * wait gives the same answer.
      */
     private void waitForThePreview(Attempt attempt, String callbackId, Outcome answer) {
         final Handover waiting = new Handover(attempt.id, attempt.camera, callbackId, answer);

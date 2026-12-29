@@ -225,6 +225,91 @@ public class StillStreamSelectionTest {
         }
     }
 
+    // ------------------------------------------------------------------ a 16:9 size next to a 4:3 preview: what the order does today
+
+    /** The largest centred part of an area that has the given shape. */
+    private static double[] centred(double width, double height, double across, double down) {
+        return width * down > height * across
+            ? new double[] { (height * across) / down, height }
+            : new double[] { width, (width * down) / across };
+    }
+
+    /**
+     * The part of a 4000 x 3000 sensor picture that a preview stream and a still stream both see, in
+     * the shape of the rectangle: what the camera library's view port gives every stream of a
+     * session. A model of a camera that fills each stream from the middle of its sensor, as the
+     * platform requires; what a camera really does is measured on it, not here.
+     */
+    private static String shared(int[] preview, int[] still, int rectangleWidth, int rectangleHeight) {
+        double[] first = centred(4000, 3000, preview[0], preview[1]);
+        double[] second = centred(4000, 3000, still[0], still[1]);
+        double[] both = centred(Math.min(first[0], second[0]), Math.min(first[1], second[1]), rectangleWidth, rectangleHeight);
+        return Math.round(both[0]) + "x" + Math.round(both[1]);
+    }
+
+    /**
+     * Records what the order does; it is no statement that it should. The order counts what a size
+     * can contribute and prefers the fewest pixels. It does not count what a size of another shape
+     * takes from the other streams: next to a 4:3 preview a 16:9 still leaves only three quarters
+     * of each direction, so the preview and every later picture show less of the scene.
+     */
+    @Test
+    public void besideAFourByThreePreviewASixteenByNineSizeWithFewerPixelsComesFirstAndNarrowsWhatAllStreamsShow() {
+        List<int[]> camera = sizes(1600, 1200, 640, 480, 4000, 3000, 1920, 1080, 3840, 2160);
+        int[] preview = { 1600, 1200 };
+
+        // 2400x1800 from a 4:3 rectangle: the 4:3 middle of 3840x2160 holds it, with 8.3 megapixels instead of 12.
+        assertArrayEquals(new int[] { 2880, 2160 }, StillStreamSelection.usablePart(new int[] { 3840, 2160 }, 0, 400, 300));
+        assertTrue(StillSizePolicy.isCovered(2880, 2160, 2400, 1800));
+        assertEquals(
+            "3840x2160 4000x3000 1600x1200 1920x1080 640x480",
+            describe(StillStreamSelection.order(camera, 0, 400, 300, 2400, 1800))
+        );
+        assertArrayEquals("upright as well", new int[] { 3840, 2160 }, StillStreamSelection.order(camera, 90, 300, 400, 2400, 1800).get(0));
+        assertTrue(StillStreamSelection.wouldGiveMore(camera, 0, 400, 300, 2400, 1800, 1600, 1200, 1600, 1200));
+
+        // 2000x2000 from a square rectangle, which has a 4:3 preview too.
+        assertFalse(PreviewGeometry.isWideFamily(500, 500));
+        assertArrayEquals(new int[] { 2160, 2160 }, StillStreamSelection.usablePart(new int[] { 3840, 2160 }, 90, 500, 500));
+        assertEquals(
+            "3840x2160 4000x3000 1600x1200 1920x1080 640x480",
+            describe(StillStreamSelection.order(camera, 90, 500, 500, 2000, 2000))
+        );
+
+        // What the streams of the session share before and after, on a sensor of 4000 x 3000.
+        assertEquals("4000x3000", shared(preview, new int[] { 1600, 1200 }, 400, 300));
+        assertEquals("4000x3000", shared(preview, new int[] { 4000, 3000 }, 400, 300));
+        assertEquals("3000x2250", shared(preview, new int[] { 3840, 2160 }, 400, 300));
+        assertEquals("3000x3000", shared(preview, new int[] { 4000, 3000 }, 500, 500));
+        assertEquals("2250x2250", shared(preview, new int[] { 3840, 2160 }, 500, 500));
+    }
+
+    @Test
+    public void aSmallerFourByThreeSizeThatServesTheRequestComesBeforeTheSixteenByNineSize() {
+        // 3264x2448 has 7.99 megapixels, 3840x2160 8.29: the size of the preview's own shape comes first.
+        List<int[]> camera = sizes(1600, 1200, 4000, 3000, 3264, 2448, 1920, 1080, 3840, 2160);
+        assertArrayEquals(new int[] { 3264, 2448 }, StillStreamSelection.order(camera, 0, 400, 300, 2400, 1800).get(0));
+        assertArrayEquals(new int[] { 3264, 2448 }, StillStreamSelection.order(camera, 90, 500, 500, 2000, 2000).get(0));
+        assertEquals("4000x3000", shared(new int[] { 1600, 1200 }, new int[] { 3264, 2448 }, 400, 300));
+
+        // It is the pixel count that decides, not the shape: 3456x2592 has 8.96 megapixels.
+        List<int[]> larger = sizes(1600, 1200, 4000, 3000, 3456, 2592, 1920, 1080, 3840, 2160);
+        assertEquals(
+            "3840x2160 3456x2592 4000x3000 1600x1200 1920x1080",
+            describe(StillStreamSelection.order(larger, 0, 400, 300, 2400, 1800))
+        );
+    }
+
+    @Test
+    public void besideASixteenByNinePreviewAFourByThreeSizeTakesNothingFromWhatTheStreamsShow() {
+        // The other mixture. A 4:3 still sees at least what a 16:9 preview sees, in both directions.
+        List<int[]> camera = sizes(1920, 1080, 1600, 1200, 4000, 3000);
+        assertTrue(PreviewGeometry.isWideFamily(1600, 900));
+        assertArrayEquals(new int[] { 4000, 3000 }, StillStreamSelection.order(camera, 0, 1600, 900, 2400, 1800).get(0));
+        assertEquals("4000x2250", shared(new int[] { 1920, 1080 }, new int[] { 1920, 1080 }, 1600, 900));
+        assertEquals("4000x2250", shared(new int[] { 1920, 1080 }, new int[] { 4000, 3000 }, 1600, 900));
+    }
+
     // ------------------------------------------------------------------ is a rebind worth it?
 
     private static boolean wouldGiveMore(List<int[]> sizes, int requiredLong, int requiredShort, int[] bound) {
